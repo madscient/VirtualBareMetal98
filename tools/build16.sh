@@ -210,6 +210,9 @@ ls -l "$out/PAGE0IPL.BIN" | awk '{print $5, "bytes  PAGE0IPL.BIN"}'
 ia16-elf-gcc -c "$root/tests/boot/deferipl.S" -o "$out/deferipl.o"
 ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/DEFERIPL.BIN" "$out/deferipl.o"
 ls -l "$out/DEFERIPL.BIN" | awk '{print $5, "bytes  DEFERIPL.BIN"}'
+ia16-elf-gcc -c "$root/tests/boot/wrapipl.S" -o "$out/wrapipl.o"
+ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/WRAPIPL.BIN" "$out/wrapipl.o"
+ls -l "$out/WRAPIPL.BIN" | awk '{print $5, "bytes  WRAPIPL.BIN"}'
 ia16-elf-gcc -c "$root/tests/boot/vramipl.S" -o "$out/vramipl.o"
 ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/VRAMIPL.BIN" "$out/vramipl.o"
 ls -l "$out/VRAMIPL.BIN" | awk '{print $5, "bytes  VRAMIPL.BIN"}'

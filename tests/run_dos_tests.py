@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DOS 向けにビルドした試験プログラムを DOS 上で走らせる。
 
-    python tests/run_dos_tests.py [img] [fdb] [fdmem] [mon] [boot] [hook] [msdos] [nfdid] [boot2dd] [d88] [blank] [profile] [shot] [con] [isr] [cpu] [menu] [page0] [kdefer] [hotmod] [keys] [hotkey] [v86]
+    python tests/run_dos_tests.py [img] [fdb] [fdmem] [mon] [boot] [hook] [msdos] [nfdid] [boot2dd] [d88] [blank] [profile] [shot] [con] [isr] [cpu] [menu] [page0] [wrap] [kdefer] [hotmod] [keys] [hotkey] [v86]
 
     img      ディスクイメージ層。int が 16 ビットの環境でもホスト OS 上と同じ結果になるか
     fdb      INT 1Bh の意味論 (fdbios)。同上
@@ -21,6 +21,7 @@
     cpu      ホストの CPU の世代 (CPUID、TSC) による判定と、ゲストの実行中だけ CR4 の TSD を立てること (DOSBox-X だけ)
     menu     VM メニュー。-menuat で開き -menukeys で操作して、画面の復元とゲストの再開を見る
     page0    ゲストが BIOS のワークエリアに書いたものを BIOS が使うか (ゲストの 0 番ページの置き場)
+    wrap     ゲストの番地が 1MB で折り返すか (FFFF:0010 以上が 0000:0000 からに当たる)
     kdefer   ゲストが割り込み禁止のままホスト世界へ行った間のキーが、あとで届くか
     hotmod   -hotkey で選んだ修飾キー (CTRL か SHIFT) だけがホットキーになるか
     keys     ホスト世界にいる間 (INT 1Bh の処理中) に押されたキーがゲストに届くか、VM メニューが実物のキーで閉じるか (DOSBox-X だけ)
@@ -1300,6 +1301,43 @@ def test_page0(work):
     return ok
 
 
+def test_wrap(work):
+    """ゲストの番地が 1MB で折り返すか (design.md §3)。PC-9801VM の V30 には A20 が無く、FFFF:0010 以上は 0000:0000 からに
+    当たる。試験用の IPL (tests/boot/wrapipl.S) は、0 番ページと 8 番ページに置いた印を FFFF 側から読み、読めたページ
+    だけ FFFF 側から書いて 0000 側で読み返す。0 番ページはゲストが動いている間だけ実メモリの 0 番ページに置くので、
+    置かない版 (-nopage0) でも同じ結果になることを見る。印は 0 でない値なので、何も読めない (0 が返る) 場合と見分けられる"""
+    with open(os.path.join(BUILT, 'WRAPIPL.BIN'), 'rb') as f:
+        img = bytearray(77 * 2 * 8 * 1024)
+        img[0:1024] = f.read()
+    with open(os.path.join(work, 'WR.IMG'), 'wb') as f:
+        f.write(img)
+    for name in ('WR.OUT', 'WR.LOG', 'WRN.OUT', 'WRN.LOG'):
+        if os.path.exists(os.path.join(work, name)):
+            os.remove(os.path.join(work, name))
+    # 止まるとメニューが開くので、開発用のキー列で「4 (終了)、Y」と答える。止まった所の様子 (-peek を含む) はログに残る
+    finished = dosenv.run_batch(['VBM98.EXE -fdd0 WR.IMG -peek 00600 -menukeys 04,15 -log WR.LOG > WR.OUT',
+                                 'VBM98.EXE -fdd0 WR.IMG -nopage0 -peek 00600 -menukeys 04,15 -log WRN.LOG > WRN.OUT'],
+                                180, core='normal')
+    checks = [('batch finished', finished)]
+    for logname, label in (('WR.LOG', ''), ('WRN.LOG', ' (-nopage0)')):
+        rec = [l for l in imgtests.read_lines(work, logname) or [] if l.startswith('VBM98: guest 00600: ')]
+        got = rec[0].split(': ')[2].split() if rec else []
+        for l in rec:
+            print('  %s%s' % (l, label))
+        checks += [
+            ('read FFFF:0710 gives what was put at 0000:0700 (page 0)%s' % label, got[0:4] == ['A5', '5A', 'C3', '3C']),
+            ('read FFFF:8010 gives what was put at 0000:8000 (page 8)%s' % label, got[4:8] == ['11', '22', '33', '44']),
+            ('write FFFF:0714 lands at 0000:0704%s' % label, got[8:9] == ['96']),
+            ('write FFFF:8014 lands at 0000:8004%s' % label, got[9:10] == ['69']),
+        ]
+    ok = True
+    for name, c in checks:
+        print('%s %s' % ('ok  ' if c else 'FAIL', name))
+        ok = ok and c
+    print('1MB の折り返し: %s' % ('通過' if ok else '失敗'))
+    return ok
+
+
 def test_kdefer(work):
     """ゲストが割り込み禁止のままホスト世界へ行き、そのあとホスト世界へ戻らないとき、その間に控えたキーがあとで届くか。
     試験用の IPL (tests/boot/deferipl.S) は、割り込み禁止のまま INT 1Bh を 1 回呼んだあと、VSYNC 割り込みを受けながら
@@ -2048,7 +2086,7 @@ def test_fdmem(work):
 TESTS = (('img', 'IMGDUMP.EXE', test_img), ('fdb', 'FDBTEST.EXE', test_fdb), ('fdmem', 'VBM98.EXE', test_fdmem), ('mon', 'MONPROBE.EXE', test_mon), ('boot', 'VBM98.EXE', test_boot),
          ('hook', 'VBM98.EXE', test_hook), ('msdos', 'VBM98.EXE', test_msdos), ('nfdid', 'VBM98.EXE', test_nfdid),
          ('boot2dd', 'VBM98.EXE', test_boot2dd), ('d88', 'VBM98.EXE', test_d88), ('blank', 'VBM98.EXE', test_blank), ('profile', 'VBM98.EXE', test_profile),
-         ('shot', 'VBM98.EXE', test_shot), ('con', 'VBM98.EXE', test_con), ('isr', 'VBM98.EXE', test_isr), ('cpu', 'VBM98.EXE', test_cpu), ('menu', 'VBM98.EXE', test_menu), ('page0', 'VBM98.EXE', test_page0), ('kdefer', 'VBM98.EXE', test_kdefer),
+         ('shot', 'VBM98.EXE', test_shot), ('con', 'VBM98.EXE', test_con), ('isr', 'VBM98.EXE', test_isr), ('cpu', 'VBM98.EXE', test_cpu), ('menu', 'VBM98.EXE', test_menu), ('page0', 'VBM98.EXE', test_page0), ('wrap', 'VBM98.EXE', test_wrap), ('kdefer', 'VBM98.EXE', test_kdefer),
          ('hotmod', 'VBM98.EXE', test_hotmod),
          ('keys', 'VBM98.EXE', test_keys), ('hotkey', 'VBM98.EXE', test_hotkey),
          ('v86', 'VBM98.EXE', test_v86))
