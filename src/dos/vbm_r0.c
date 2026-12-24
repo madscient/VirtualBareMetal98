@@ -107,6 +107,7 @@ u8 vid_gdisp, vid_tdisp;
 u8 vid_glr = VID_GLR_NONE;
 u8 vid_mode68;
 struct vid_text vid_text;
+u8 vid_vsync;
 static u8 glr_wait;             /* グラフィック GDC に CSRFORM が書かれ、最初のパラメータを待っている */
 static u8 glr_was;              /* 待つ前に、ポート A0h をトラップしていたか */
 u8 shot_wait, shot_max, shot_clean;
@@ -362,6 +363,8 @@ u16 mon_on_int(u8 vec, struct mon_vframe *f, struct mon_gregs *r)
     } else {
         log_ev(vec, EV_SOFT, f, (u16)r->eax);
     }
+    if (vec == IRQ_FIRST + 2)
+        vid_vsync = 0;
     mon_reflect(vec, f);
     /*
      * 控えたキーが渡せずに残っている: いま渡したハードウェア割り込みのハンドラの戻り先を、横取り印 (HOOK_FEED) に
@@ -560,7 +563,7 @@ static u8 dma_in(u16 port, u16 *v)
 }
 
 /*
- * トラップしているポートはキーボード (41h/43h)、表示系の写し、DIP スイッチ、-iotrap の読み替え元、
+ * トラップしているポートはキーボード (41h/43h)、表示系と VSYNC 割り込みの許可 (64h) の写し、DIP スイッチ、-iotrap の読み替え元、
  * トレース用 (-traceio)。読み替え (iotrap_map) を先に通し、あとの処理は読み替えた先のポートで行う。
  * 記録に残すのはゲストが指したポート。32 ビットの I/O は下位 16 ビットだけ通す (32 ビットのシフトは
  * ring 0 の C で書けない)
@@ -699,6 +702,8 @@ u16 mon_on_out(u16 port, u8 size, u32 val)
         else if (v == 0x0C || v == 0x0E)
             *disp = 0;
     }
+    if (port == 0x64)
+        vid_vsync = 1;
     /* 8251 のコマンドの写し (vbm.h の kbd_cmd)。内部リセット (bit 6) の次の 1 バイトはモード指定で、コマンドではない */
     if (port == KBD_STAT && size == 1) {
         if (kbd_cmd_mode)

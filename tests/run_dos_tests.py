@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DOS 向けにビルドした試験プログラムを DOS 上で走らせる。
 
-    python tests/run_dos_tests.py [img] [fdb] [fdmem] [mon] [boot] [hook] [msdos] [nfdid] [boot2dd] [d88] [blank] [profile] [shot] [con] [isr] [cpu] [menu] [page0] [wrap] [kdefer] [hotmod] [keys] [hotkey] [v86]
+    python tests/run_dos_tests.py [img] [fdb] [fdmem] [mon] [boot] [hook] [msdos] [nfdid] [boot2dd] [d88] [blank] [profile] [shot] [con] [isr] [cpu] [menu] [vsync] [page0] [wrap] [kdefer] [hotmod] [keys] [hotkey] [v86]
 
     img      ディスクイメージ層。int が 16 ビットの環境でもホスト OS 上と同じ結果になるか
     fdb      INT 1Bh の意味論 (fdbios)。同上
@@ -20,6 +20,7 @@
     isr      ゲストが割り込みの処理の途中のまま離れたとき、割り込みコントローラを片付けて DOS に戻るか
     cpu      ホストの CPU の世代 (CPUID、TSC) による判定と、ゲストの実行中だけ CR4 の TSD を立てること (DOSBox-X だけ)
     menu     VM メニュー。-menuat で開き -menukeys で操作して、画面の復元とゲストの再開を見る
+    vsync    VM メニューを閉じたあとも、ゲストに VSYNC 割り込みが来続けるか (実機の BIOS の待ち方を真似る常駐物の上で)
     page0    ゲストが BIOS のワークエリアに書いたものを BIOS が使うか (ゲストの 0 番ページの置き場)
     wrap     ゲストの番地が 1MB で折り返すか (FFFF:0010 以上が 0000:0000 からに当たる)
     kdefer   ゲストが割り込み禁止のままホスト世界へ行った間のキーが、あとで届くか
@@ -1259,6 +1260,72 @@ def test_menu(work):
     return ok
 
 
+def test_vsync(work):
+    """VM メニューを開いて閉じたあとも、ゲストに VSYNC 割り込み (IRQ2) が来続けるか。この割り込みはポート 64h に書くたびに
+    1 回だけ来る。実機の BIOS は画面を設定するときにそれを 1 回使うので (design.md §12)、メニューの出し入れでゲストの許可が
+    失われる。エミュレータの内蔵の BIOS は使わないので、同じ形で待つ常駐プログラム (tests/boot/vswait.S) を先に入れる。
+    待った回数を実行のたびに読み、メニューの出し入れが本当に割り込みを使ったことを確かめる (使っていなければ、この試験は
+    何も見ていない)。1 回しか許可しないゲストには、メニューのあとも余計な割り込みが届かないことを見る。常駐プログラムを
+    入れる前の実行 (VSL) は、割り込みを使わない BIOS の上で、要求が上がったまま届いていないときにメニューを出し入れする"""
+    for binname, imgname in (('VSYNCIPL.BIN', 'VS.IMG'), ('VSYNC1.BIN', 'VS1.IMG'), ('VSYNCL.BIN', 'VSL.IMG')):
+        with open(os.path.join(BUILT, binname), 'rb') as f:
+            img = bytearray(77 * 2 * 8 * 1024)
+            img[0:1024] = f.read()
+        with open(os.path.join(work, imgname), 'wb') as f:
+            f.write(img)
+    shutil.copy2(os.path.join(BUILT, 'VSWAIT.COM'), os.path.join(work, 'VSWAIT.COM'))
+    # 許可し続けるゲスト (VS.IMG) は最後にする。止まったときに残した許可が、次に走るゲストに 1 回届くことがあるため
+    # (DOSBox-X。割り込みコントローラの要求は、DOS に戻っても残る)
+    runs = (('VSL', 'VSL.IMG', '-menuat 50 -menukeys 00 -feedkeys 1D '), ('VS1N', 'VS1.IMG', ''), ('VS1M', 'VS1.IMG', '-menuat 50 -menukeys 00 '),
+            ('VSN', 'VS.IMG', ''), ('VSM', 'VS.IMG', '-menuat 50 -menukeys 00 '))
+    for name in [tag + ext for tag, _, _ in runs for ext in ('.OUT', '.LOG', '.CNT')] + ['VS0.CNT']:
+        if os.path.exists(os.path.join(work, name)):
+            os.remove(os.path.join(work, name))
+    cmds = []
+    for tag, img, opt in runs:
+        if tag == 'VS1N':
+            cmds += ['VSWAIT.COM', 'VSWAIT.COM R > VS0.CNT']
+        cmds.append('VBM98.EXE -fdd0 %s -tick %s-stopafter 150 -peek 00600 -log %s.LOG > %s.OUT' % (img, opt, tag, tag))
+        cmds.append('VSWAIT.COM R > %s.CNT' % tag)
+    finished = dosenv.run_batch(cmds, 120, core='normal')
+    seen, waited, stopped, menu = {}, {}, {}, {}
+    before = None
+    for tag in ['VSL', 'VS0'] + [r[0] for r in runs[1:]]:
+        m = re.search(r'VSWAIT waits=([0-9A-F]{4})', '\n'.join(imgtests.read_lines(work, tag + '.CNT') or []))
+        now = int(m.group(1), 16) if m else None
+        waited[tag] = now - before if now is not None and before is not None else -1
+        before = now
+    for tag, _, _ in runs:
+        out = '\n'.join(imgtests.read_lines(work, tag + '.OUT') or [])
+        m = re.search(r'guest 00600: ([0-9A-F]{2}) ([0-9A-F]{2})', out)
+        seen[tag] = int(m.group(2) + m.group(1), 16) if m else -1
+        stopped[tag] = 'stopped after 150' in out
+        menu[tag] = any('VM menu (hotkey): resumed' in l for l in imgtests.read_lines(work, tag + '.LOG') or [])
+        print('  (%s) %d VSYNC interrupts reached the guest; the host BIOS %s; menu %s'
+              % (tag, seen[tag], 'waited %d times' % waited[tag] if waited[tag] >= 0 else 'does not wait',
+                 'opened and closed' if menu[tag] else 'not opened'))
+    before_tsr = any('not resident' in l for l in imgtests.read_lines(work, 'VSL.CNT') or [])
+    checks = (
+        ('batch finished', finished),
+        ('all the guests ran to -stopafter', all(stopped.values())),
+        ('the menu was opened and closed only in the runs that asked for it',
+         menu == {'VSL': True, 'VSN': False, 'VSM': True, 'VS1N': False, 'VS1M': True}),
+        ('VSL ran before the program that uses up the interrupt was installed', before_tsr),
+        ('opening and closing the menu used up VSYNC interrupts in the host BIOS (2 more waits than without it)',
+         waited['VSN'] > 0 and waited['VSM'] == waited['VSN'] + 2 and waited['VS1M'] == waited['VS1N'] + 2),
+        ('without the menu the interrupt comes about 56 times a second (60 or more in 1.5 seconds)', seen['VSN'] >= 60),
+        ('after the menu it keeps coming (at most 10 fewer)', seen['VSM'] >= max(seen['VSN'] - 10, 50)),
+        ('guest that allowed it once: exactly one, with or without the menu', seen['VS1N'] == 1 and seen['VS1M'] == 1),
+        ('guest that allowed it once and opened IRQ2 right after the menu, with the request already raised: exactly one', seen['VSL'] == 1),
+    )
+    ok = True
+    for name, c in checks:
+        print('%s %s' % ('ok  ' if c else 'FAIL', name))
+        ok = ok and c
+    print('メニューのあとの VSYNC 割り込み: %s' % ('通過' if ok else '失敗'))
+    return ok
+
+
 def test_page0(work):
     """BIOS がゲストの BIOS のワークエリアを読み書きするか。試験用の IPL (tests/boot/page0ipl.S) は、ワークエリアに書いた値を
     INT 18h で尋ね (読む側)、開発用の -feedkeys で渡させたキーの結果を自分で読んで (書く側: キーボード割り込みのハンドラ)、
@@ -2086,7 +2153,7 @@ def test_fdmem(work):
 TESTS = (('img', 'IMGDUMP.EXE', test_img), ('fdb', 'FDBTEST.EXE', test_fdb), ('fdmem', 'VBM98.EXE', test_fdmem), ('mon', 'MONPROBE.EXE', test_mon), ('boot', 'VBM98.EXE', test_boot),
          ('hook', 'VBM98.EXE', test_hook), ('msdos', 'VBM98.EXE', test_msdos), ('nfdid', 'VBM98.EXE', test_nfdid),
          ('boot2dd', 'VBM98.EXE', test_boot2dd), ('d88', 'VBM98.EXE', test_d88), ('blank', 'VBM98.EXE', test_blank), ('profile', 'VBM98.EXE', test_profile),
-         ('shot', 'VBM98.EXE', test_shot), ('con', 'VBM98.EXE', test_con), ('isr', 'VBM98.EXE', test_isr), ('cpu', 'VBM98.EXE', test_cpu), ('menu', 'VBM98.EXE', test_menu), ('page0', 'VBM98.EXE', test_page0), ('wrap', 'VBM98.EXE', test_wrap), ('kdefer', 'VBM98.EXE', test_kdefer),
+         ('shot', 'VBM98.EXE', test_shot), ('con', 'VBM98.EXE', test_con), ('isr', 'VBM98.EXE', test_isr), ('cpu', 'VBM98.EXE', test_cpu), ('menu', 'VBM98.EXE', test_menu), ('vsync', 'VBM98.EXE', test_vsync), ('page0', 'VBM98.EXE', test_page0), ('wrap', 'VBM98.EXE', test_wrap), ('kdefer', 'VBM98.EXE', test_kdefer),
          ('hotmod', 'VBM98.EXE', test_hotmod),
          ('keys', 'VBM98.EXE', test_keys), ('hotkey', 'VBM98.EXE', test_hotkey),
          ('v86', 'VBM98.EXE', test_v86))

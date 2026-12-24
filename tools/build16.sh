@@ -210,6 +210,18 @@ ls -l "$out/PAGE0IPL.BIN" | awk '{print $5, "bytes  PAGE0IPL.BIN"}'
 ia16-elf-gcc -c "$root/tests/boot/deferipl.S" -o "$out/deferipl.o"
 ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/DEFERIPL.BIN" "$out/deferipl.o"
 ls -l "$out/DEFERIPL.BIN" | awk '{print $5, "bytes  DEFERIPL.BIN"}'
+ia16-elf-gcc -c "$root/tests/boot/vsyncipl.S" -o "$out/vsyncipl.o"
+ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/VSYNCIPL.BIN" "$out/vsyncipl.o"
+ls -l "$out/VSYNCIPL.BIN" | awk '{print $5, "bytes  VSYNCIPL.BIN"}'
+ia16-elf-gcc -c -DONCE "$root/tests/boot/vsyncipl.S" -o "$out/vsync1.o"
+ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/VSYNC1.BIN" "$out/vsync1.o"
+ls -l "$out/VSYNC1.BIN" | awk '{print $5, "bytes  VSYNC1.BIN"}'
+ia16-elf-gcc -c -DONCE -DLATE "$root/tests/boot/vsyncipl.S" -o "$out/vsyncl.o"
+ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/VSYNCL.BIN" "$out/vsyncl.o"
+ls -l "$out/VSYNCL.BIN" | awk '{print $5, "bytes  VSYNCL.BIN"}'
+ia16-elf-gcc -c "$root/tests/boot/vswait.S" -o "$out/vswait.o"
+ia16-elf-ld -Ttext=0x100 --oformat=binary -o "$out/VSWAIT.COM" "$out/vswait.o"
+ls -l "$out/VSWAIT.COM" | awk '{print $5, "bytes  VSWAIT.COM"}'
 ia16-elf-gcc -c "$root/tests/boot/wrapipl.S" -o "$out/wrapipl.o"
 ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/WRAPIPL.BIN" "$out/wrapipl.o"
 ls -l "$out/WRAPIPL.BIN" | awk '{print $5, "bytes  WRAPIPL.BIN"}'

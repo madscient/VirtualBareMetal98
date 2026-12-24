@@ -92,6 +92,12 @@ struct vid_text {
     u8  par_cmd, par_i, par_n, par_was;
 };
 extern struct vid_text vid_text;
+/*
+ * ゲストが VSYNC 割り込みを許可して (ポート 64h への書き込み。1 回の書き込みで 1 回だけ来る)、まだ届いていない。
+ * ring 0 側が、書き込みで 1、ゲストへ渡すときに 0 にする。実機の BIOS は画面の設定 (メニューの出し入れで呼ぶ) の中で
+ * VSYNC 割り込みを 1 回使ってしまうので、閉じるときにこれを見て許可し直す (design.md §9)。起動時とリセットで 0
+ */
+extern u8 vid_vsync;
 /* 開発用: COPY の代わりにスクリーンショットにするスキャンコード (0 なら無し)。-stopkey と同じ事情 */
 extern u8 kbd_shot_alt;
 /*

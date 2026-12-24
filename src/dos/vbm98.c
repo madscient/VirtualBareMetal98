@@ -1069,6 +1069,7 @@ static FARTEXT void __far video_guest(void)
         crt_lo = (u8)(host_crt_mode & 0x03);
     int18(0x41, 0, 0);
     vid_gdisp = 0;
+    vid_vsync = 0;
     int18(0x42, 0, 0x80);
     vid_glr = VID_GLR_NONE;
     text_mode((u8)(0x04 | crt_lo));
@@ -2102,6 +2103,16 @@ FARTEXT void __far vm_screen_resume(void)
         for (i = 0; i < vid_text.par_i; i++)
             gdc_par(0x60, p[i]);
     }
+    /*
+     * ゲストの許可した VSYNC 割り込みがまだ届いていなければ、許可し直す (vbm.h の vid_vsync)。要求がもう上がっていれば、
+     * ゲストへ戻ったときに届くので書かない (書くと 2 回になる)。許可していないゲストには、何もしない
+     */
+    if (vid_vsync) {
+        _disable();
+        if (!(pic_read(0x00, 0x0A) & 0x04))
+            pio_out8(0x64, 0);
+        _enable();
+    }
 }
 
 /*
@@ -2928,6 +2939,8 @@ static FARTEXT NOINLINE int __far vm_setup(int argc, char **argv, struct opts *o
     mon_trap_port(0xA2, 1);
     /* モードフリップフロップ (68h)。KAC モードを追い、メニューの間だけ OFF にする (vbm.h の vid_mode68) */
     mon_trap_port(0x68, 1);
+    /* VSYNC 割り込みの許可 (64h)。メニューのあとに許可し直すのに使う (vbm.h の vid_vsync) */
+    mon_trap_port(0x64, 1);
     /* CRTC (PL、BL、CL、SSL、SUR、SDR)。テキストの行の作りの写しを持ち、メニューのあとに戻す (vbm.h の vid_text) */
     for (i = 0x70; i <= 0x7A; i += 2)
         mon_trap_port((u16)i, 1);
