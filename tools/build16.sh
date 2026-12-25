@@ -201,6 +201,15 @@ ls -l "$out/FAULTIPL.BIN" | awk '{print $5, "bytes  FAULTIPL.BIN"}'
 ia16-elf-gcc -c "$root/tests/boot/isripl.S" -o "$out/isripl.o"
 ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/ISRIPL.BIN" "$out/isripl.o"
 ls -l "$out/ISRIPL.BIN" | awk '{print $5, "bytes  ISRIPL.BIN"}'
+ia16-elf-gcc -c -DHALT "$root/tests/boot/isripl.S" -o "$out/isrhlt.o"
+ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/ISRHLT.BIN" "$out/isrhlt.o"
+ls -l "$out/ISRHLT.BIN" | awk '{print $5, "bytes  ISRHLT.BIN"}'
+ia16-elf-gcc -c -DRESET "$root/tests/boot/isripl.S" -o "$out/isrrst.o"
+ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/ISRRST.BIN" "$out/isrrst.o"
+ls -l "$out/ISRRST.BIN" | awk '{print $5, "bytes  ISRRST.BIN"}'
+ia16-elf-gcc -c -DFAULT "$root/tests/boot/isripl.S" -o "$out/isrflt.o"
+ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/ISRFLT.BIN" "$out/isrflt.o"
+ls -l "$out/ISRFLT.BIN" | awk '{print $5, "bytes  ISRFLT.BIN"}'
 ia16-elf-gcc -c "$root/tests/boot/keyipl.S" -o "$out/keyipl.o"
 ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/KEYIPL.BIN" "$out/keyipl.o"
 ls -l "$out/KEYIPL.BIN" | awk '{print $5, "bytes  KEYIPL.BIN"}'
@@ -219,6 +228,12 @@ ls -l "$out/VSYNC1.BIN" | awk '{print $5, "bytes  VSYNC1.BIN"}'
 ia16-elf-gcc -c -DONCE -DLATE "$root/tests/boot/vsyncipl.S" -o "$out/vsyncl.o"
 ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/VSYNCL.BIN" "$out/vsyncl.o"
 ls -l "$out/VSYNCL.BIN" | awk '{print $5, "bytes  VSYNCL.BIN"}'
+ia16-elf-gcc -c -DHOLD "$root/tests/boot/vsyncipl.S" -o "$out/vsynch.o"
+ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/VSYNCH.BIN" "$out/vsynch.o"
+ls -l "$out/VSYNCH.BIN" | awk '{print $5, "bytes  VSYNCH.BIN"}'
+ia16-elf-gcc -c -DHOLD -DKEYED "$root/tests/boot/vsyncipl.S" -o "$out/vsynck.o"
+ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/VSYNCK.BIN" "$out/vsynck.o"
+ls -l "$out/VSYNCK.BIN" | awk '{print $5, "bytes  VSYNCK.BIN"}'
 ia16-elf-gcc -c "$root/tests/boot/vswait.S" -o "$out/vswait.o"
 ia16-elf-ld -Ttext=0x100 --oformat=binary -o "$out/VSWAIT.COM" "$out/vswait.o"
 ls -l "$out/VSWAIT.COM" | awk '{print $5, "bytes  VSWAIT.COM"}'

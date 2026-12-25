@@ -147,6 +147,13 @@ extern u8 prog_on;
 void vm_prog(char phase);
 /* ゲストから戻った理由がホットキー (実物のキー) なら 1。ホスト側が見て 0 に戻す */
 extern u8 kbd_hot;
+/*
+ * ゲストが割り込みの処理の途中 (EOI を出す前) のときにホットキーが来たら、処理が終わるのを待ってから戻る (design.md §9)。
+ * hot_wait は待っている X_HOTKEY_* (0 なら待っていない)。ホスト側が 0 にすると、待つのをやめる。
+ * hot_isr は待ち始めたときに処理中だった割り込み (上位バイトがマスタ、下位バイトがスレーブの ISR)。待たずに戻った
+ * ときは変わらないので、ホスト側が見て 0 に戻す
+ */
+extern u16 hot_wait, hot_isr;
 /* X_FAULT で戻ったときの、例外のベクタ番号とエラーコード (エラーコードのない例外では 0) */
 extern u8 fault_vec;
 extern u16 fault_err;
@@ -212,7 +219,10 @@ extern u8 kbd_stop_alt;
 extern u8 dev_tick, guest_imr0;
 /* 開発用 (-shotat): -tick の刻みがこの数に達したらスクリーンショットを撮る (0 なら無し。2 回まで)。試験で使う */
 extern u32 dev_shot_at[2];
-/* 開発用 (-menuat): -tick の刻みがこの数に達したら VM メニューを開く (0 なら無し)。試験で使う */
+/*
+ * 開発用 (-menuat): -tick の刻みがこの数に達したら VM メニューを開く (0 なら無し)。試験で使う。ホットキーと同じく、
+ * 処理中の割り込みがあれば待つ (hot_wait)
+ */
 extern u32 dev_menu_at;
 /* -log の心拍 (design.md §19): -tick の刻みをこの数ごとに数えて X_LOGTICK で戻る (0 なら無し) */
 extern u32 dev_log_every;

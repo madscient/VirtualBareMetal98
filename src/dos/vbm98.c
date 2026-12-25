@@ -1755,10 +1755,11 @@ static FARTEXT void __far print_hits(void)
  * ハンドラが 41h を読むとモニタが kbd_code を返す。IRET で横取り印に来たら (X_KBD_DONE) 次を
  * 注入するか、控えておいた本来の CS:IP に戻す。FLAGS は注入時に積んだ元の値を IRET が戻している
  */
-static u8 inject_queue[KBD_TAP_MAX];
+static u8 inject_queue[KBD_TAP_MAX + 2];
 static u8 inject_n, inject_i;
 static u8 inject_busy;      /* 注入したハンドラがまだ戻っていない (resume_cs:resume_ip が生きている) */
 static u16 resume_cs, resume_ip;
+static u8 resume_due;       /* メニューのあいだに離された修飾キーと GRPH の符号を、まだ待ち行列に入れていない */
 /* ホスト世界で控えたキーの行き先 (止めたときの表示に出す): ゲストへ渡した数、あふれて捨てた数、見送ったホットキーの数 */
 static u16 tap_fed, tap_dropped, tap_hot;
 
@@ -1787,18 +1788,6 @@ static void inject_next(struct mon_guest *g)
     inject_busy = 1;
 }
 
-/* メニューから戻るとき。ゲストが割り込みを受けられる状態 (IF=1) のときだけ注入する */
-static void resume_keys(struct mon_guest *g)
-{
-    if (!(g->eflags & EFL_IF) || inject_busy)
-        return;
-    inject_queue[0] = (u8)(kbd_mod_sc | 0x80);     /* 修飾キーの break (make + 80h) */
-    inject_queue[1] = 0xF3;     /* GRPH の break */
-    inject_n = 2;
-    inject_i = 0;
-    inject_next(g);
-}
-
 static void kbd_done(struct mon_guest *g)
 {
     g->cs = resume_cs;
@@ -1813,6 +1802,7 @@ static u8 pic_read(u8 cmd_port, u8 ocw3);
 
 /*
  * ホスト世界にいる間に控えたキー (kbdtap.S) を、ゲストのキーボード割り込みのハンドラへ順に渡す (design.md §7)。
+ * メニューのあいだに離された修飾キーと GRPH の符号 (resume_due) も、その前に同じ条件で渡す。
  * ゲストへ入る前に毎回呼ぶ。渡せるのは、ゲストが割り込みを受けられ (IF=1)、処理中の割り込みが無いときだけ:
  * ハンドラが出す EOI は、処理中のもののうち優先順位のいちばん高い 1 つを片付けるので、別の割り込みの処理の途中で
  * 渡すと、その割り込みを片付けてしまう。渡せないときは控えたまま次の機会を待つ。
@@ -1823,7 +1813,7 @@ static void feed_keys(struct mon_guest *g)
     static u8 codes[KBD_TAP_MAX];
     u8 i, n;
 
-    if (inject_busy || (!kbd_tap_count() && (dev_feed_i == dev_feed_n || !dev_feed_ok)))
+    if (inject_busy || (!resume_due && !kbd_tap_count() && (dev_feed_i == dev_feed_n || !dev_feed_ok)))
         return;
     _disable();
     if (!(g->eflags & EFL_IF) || pic_read(0x00, 0x0B)) {
@@ -1842,16 +1832,21 @@ static void feed_keys(struct mon_guest *g)
     while (dev_feed_ok && dev_feed_i < dev_feed_n && n < KBD_TAP_MAX)
         codes[n++] = dev_feed[dev_feed_i++];
     inject_n = inject_i = 0;
+    if (resume_due) {
+        resume_due = 0;
+        inject_queue[inject_n++] = (u8)(kbd_mod_sc | 0x80);     /* 修飾キーの break (make + 80h) */
+        inject_queue[inject_n++] = 0xF3;                        /* GRPH の break */
+    }
     for (i = 0; i < n; i++) {
-        if (kbd_note(codes[i]))
+        if (kbd_note(codes[i])) {
             tap_hot++;
-        else
+        } else {
             inject_queue[inject_n++] = codes[i];
+            tap_fed++;
+        }
     }
-    if (inject_n) {
-        tap_fed += inject_n;
+    if (inject_n)
         inject_next(g);
-    }
 }
 
 /* ---------------------------------------------------------------- リセット */
@@ -1915,6 +1910,7 @@ static FARTEXT int __far vm_reset(struct mon_guest *g)
     kbd_pending = 0;
     inject_n = inject_i = 0;
     inject_busy = 0;
+    resume_due = 0;
     kbd_feed_wait = 0;
     dma_reset();
     guest_imr_m = init_imr_m;
@@ -1926,6 +1922,8 @@ static FARTEXT int __far vm_reset(struct mon_guest *g)
     return load_ipl(g) ? 1 : 0;
 }
 
+static FARTEXT void __far isr_settle(const char *what);
+
 /* リセットの入口の共通処理。why は表示用 (guest / hotkey / menu) */
 static FARTEXT void __far reset_vm(struct mon_guest *g, const char *why, int *running, int *code)
 {
@@ -1934,6 +1932,7 @@ static FARTEXT void __far reset_vm(struct mon_guest *g, const char *why, int *ru
     /* 起動し直せなかったときは、その理由を出して終わる */
     keep_on();
     say("VBM98: reset (%s)\n", why);
+    isr_settle("the guest was reset");
     r = vm_reset(g);
     if (r) {
         *running = 0;
@@ -2271,13 +2270,13 @@ static u8 pic_read(u8 cmd_port, u8 ocw3)
 }
 
 /*
- * ゲストを離れて DOS に戻るとき、割り込みコントローラに処理中の割り込みが残っていれば片付ける。ホットキーは
- * キーボード割り込みで拾うので、ゲストがほかの割り込みの処理の途中 (EOI を出す前) だったときは、その割り込みが
- * 処理中のまま残る。残ると、それ以下の優先順位の割り込みがホストに届かない (スレーブ側の割り込みの処理中なら、
- * スレーブ側の全部。ディスクの割り込みもそこにある)。ゲストはもう続きを実行しないので、EOI を出して片付けてよい。
- * EOI (20h) は、処理中のもののうち優先順位のいちばん高い 1 つを片付ける
+ * 割り込みコントローラに残っている、処理中の割り込みを片付ける。残っていると、それ以下の優先順位の割り込みがホストに
+ * 届かない (スレーブ側の割り込みの処理中なら、スレーブ側の全部。ディスクの割り込みもそこにある)。ゲストがハンドラの
+ * 続きを実行するなら、呼ばずに EOI を待つ (hot_wait): 先に片付けると、ハンドラの途中で同じ割り込みがもう一度入る。
+ * EOI (20h) は、処理中のもののうち優先順位のいちばん高い 1 つを片付ける。片付けたものを、上位バイトがマスタ、
+ * 下位バイトがスレーブの ISR の形で返す
  */
-static FARTEXT void __far pic_settle(void)
+static FARTEXT u16 __far pic_clear(void)
 {
     u8 m, s, i;
 
@@ -2289,21 +2288,36 @@ static FARTEXT void __far pic_settle(void)
     for (i = 0; i < 8 && pic_read(0x00, 0x0B); i++)
         pio_out8(0x00, 0x20);
     _enable();
-    if (m | s)
+    return (u16)(((u16)m << 8) | s);
+}
+
+/* ゲストを離れて DOS に戻るとき */
+static FARTEXT void __far pic_settle(void)
+{
+    u16 was = pic_clear();
+
+    if (was)
         say("VBM98: interrupts were in service when the guest was left (master %02X, slave %02X); cleared, now %02X %02X\n",
-            m, s, pic_read(0x00, 0x0B), pic_read(0x08, 0x0B));
+            was >> 8, was & 0xFF, pic_read(0x00, 0x0B), pic_read(0x08, 0x0B));
 }
 
 /*
- * メニューを開くときは、ゲストがあとで続きを実行するので片付けられない。処理中の割り込みが残っていたことだけを
- * ログに残す (メニューの中でディスクが動かない、という報告が来たときの手がかり)
+ * メニューなどを開く前と、リセットの前。どちらも、ホストの BIOS が割り込みを待つことがある (画面の設定は VSYNC 割り込み、
+ * ディスクはスレーブ側の割り込み)。ホットキーは、ゲストの割り込みの処理が終わるのを待ってから戻ってくる (vbm.h の
+ * hot_wait) ので、ここで処理中のものが残っているのは、割り込み禁止の HLT、リセット、待っても終わらないのでホットキーが
+ * もう一度押されたとき。最後の場合だけは、閉じたあとでゲストが続きを実行する (同じ割り込みが重なって入ることがある)
  */
-static FARTEXT void __far isr_note(const char *what)
+static FARTEXT void __far isr_settle(const char *what)
 {
-    u8 m = pic_read(0x00, 0x0B), s = pic_read(0x08, 0x0B);
+    u16 was = pic_clear();
 
-    if (m | s)
-        log_line("VBM98: %s while interrupts were in service (master %02X, slave %02X)\n", what, m, s);
+    if (was)
+        log_line("VBM98: %s with interrupts still in service (master %02X, slave %02X); cleared\n", what, was >> 8, was & 0xFF);
+    else if (hot_isr && !hot_wait)
+        log_line("VBM98: %s after waiting for the interrupt handlers of the guest (in service: master %02X, slave %02X)\n",
+                 what, hot_isr >> 8, hot_isr & 0xFF);
+    hot_wait = 0;
+    hot_isr = 0;
 }
 
 /*
@@ -2788,12 +2802,16 @@ static FARTEXT void __far halt_note(const struct mon_guest *g)
 }
 
 /*
- * stop_report のあと、割り込みを許してから呼ぶ。先にログをファイルへ書き (ここで固まっても画面には内容が残っている)、
- * キーを待つ。待たずに進むと、ホストの画面を戻すときに内容が消える。標準出力がファイルに向いているとき (画面を
- * 見ていない) と、開発用の停止では待たない
+ * stop_report のあと、割り込みを許してから呼ぶ。処理中の割り込みを片付けてから (残っていると、ディスクやキーボードの
+ * 割り込みが来ない)、ログをファイルへ書き (ここで固まっても画面には内容が残っている)、キーを待つ。待たずに進むと、
+ * ホストの画面を戻すときに内容が消える。標準出力がファイルに向いているとき (画面を見ていない) と、開発用の停止では
+ * 待たない
  */
 static FARTEXT void __far stop_wait(u16 rc)
 {
+    say_sink(put_nowhere);
+    pic_settle();
+    say_sink(0);
     log_release();
     if (rc == X_STOP || !say_on_screen())
         return;
@@ -3101,6 +3119,7 @@ int main(int argc, char **argv)
             else
                 log_line("VBM98: guest halted with interrupts disabled at %04X:%04X\n", g.cs, g.ip);
             halt_note(&g);
+            isr_settle("the VM menu was opened");
             mrc = menu_main();
             note_menu("guest halted", mrc);
             if (mrc == MENU_EXIT)
@@ -3119,18 +3138,18 @@ int main(int argc, char **argv)
             running = 0;
             break;
         case X_HOTKEY_STOP:
-            isr_note("the exit confirmation was opened");
+            isr_settle("the exit confirmation was opened");
             if (menu_confirm_exit()) {
                 keep_on();
                 say("VBM98: exit by the hotkey (%s+GRPH+STOP)\n", HOTKEY_MOD_NAME);
                 running = 0;
             } else {
                 log_line("VBM98: %s+GRPH+STOP: cancelled\n", HOTKEY_MOD_NAME);
-                resume_keys(&g);
+                resume_due = 1;
             }
             break;
         case X_HOTKEY_MENU:
-            isr_note("the VM menu was opened");
+            isr_settle("the VM menu was opened");
             mrc = menu_main();
             note_menu("hotkey", mrc);
             if (mrc == MENU_EXIT)
@@ -3138,23 +3157,25 @@ int main(int argc, char **argv)
             else if (mrc == MENU_RESET)
                 reset_vm(&g, "menu", &running, &code);
             else
-                resume_keys(&g);
+                resume_due = 1;
             break;
         case X_HOTKEY_FDD0:
-            isr_note("the disk selection was opened");
+            isr_settle("the disk selection was opened");
             menu_disk(0);
-            resume_keys(&g);
+            resume_due = 1;
             break;
         case X_HOTKEY_FDD1:
-            isr_note("the disk selection was opened");
+            isr_settle("the disk selection was opened");
             menu_disk(1);
-            resume_keys(&g);
+            resume_due = 1;
             break;
         case X_HOTKEY_SHOT:
-            shot_hotkey();
             /* 実物のホットキーなら、離した符号はモニタが読み捨てている。ゲストには押した符号しか届いていない */
-            if (kbd_hot)
-                resume_keys(&g);
+            if (kbd_hot) {
+                isr_settle("a screenshot was taken");
+                resume_due = 1;
+            }
+            shot_hotkey();
             break;
         case X_LOGTICK:
             vm_prog('L');

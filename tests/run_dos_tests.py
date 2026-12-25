@@ -44,6 +44,37 @@ import imgtests
 BUILT = os.path.join(imgtests.ROOT, 'build', 'dos')
 
 
+def put_ipl(work, binname, imgname):
+    """試験用の IPL を先頭のセクタに置いた 1.25MB のイメージを作る"""
+    with open(os.path.join(BUILT, binname), 'rb') as f:
+        img = bytearray(77 * 2 * 8 * 1024)
+        img[0:1024] = f.read()
+    with open(os.path.join(work, imgname), 'wb') as f:
+        f.write(img)
+
+
+def fresh(work, names):
+    for name in names:
+        if os.path.exists(os.path.join(work, name)):
+            os.remove(os.path.join(work, name))
+
+
+def peek(lines, addr):
+    """-peek の行 (16 バイト)。無ければ None"""
+    for l in lines:
+        if l.startswith('VBM98: guest %05X: ' % addr):
+            return [int(x, 16) for x in l.split(': ')[2].split()[:16]]
+    return None
+
+
+def report(checks):
+    ok = True
+    for name, c in checks:
+        print('%s %s' % ('ok  ' if c else 'FAIL', name))
+        ok = ok and bool(c)
+    return ok
+
+
 def test_img(work, exe='IMGDUMP.EXE'):
     steps = imgtests.prepare(work)
     finished = dosenv.run_batch(imgtests.batch_lines(steps, exe), 1800)
@@ -1064,7 +1095,7 @@ def test_con(work):
 def test_isr(work):
     """ゲストが割り込みの処理の途中 (EOI を出す前) のまま離れたとき、割り込みコントローラを片付けて DOS に戻るか。
     試験用の IPL (tests/boot/isripl.S) は VSYNC 割り込みのハンドラに入ったまま回り続ける。-stopafter がタイマ割り込みで
-    止めるので、IRQ2 (マスタの bit 2) が処理中のまま残る"""
+    止めるので、IRQ2 (マスタの bit 2) が処理中のまま残る。止めずに離れる形は isr_abandoned"""
     with open(os.path.join(BUILT, 'ISRIPL.BIN'), 'rb') as f:
         img = bytearray(77 * 2 * 8 * 1024)
         img[0:1024] = f.read()
@@ -1088,8 +1119,60 @@ def test_isr(work):
     ):
         print('%s %s' % ('ok  ' if c else 'FAIL', name))
         ok = ok and c
+    ok = isr_abandoned(work) and ok
     print('処理中の割り込みの後始末: %s' % ('通過' if ok else '失敗'))
     return ok
+
+
+def isr_abandoned(work):
+    """割り込みの処理の途中で、ゲストが自分から先へ進まなくなる 3 つの形 (tests/boot/isripl.S)。どれも、残った割り込みを
+    片付けないと、VBM98 かゲストがその先で待つ割り込みが来ない:
+      VSYNC 割り込みの処理中に割り込み禁止で HLT する。VBM98 はメニューを開く。VSYNC 割り込みを待つ BIOS
+      (tests/boot/vswait.S) の上では、画面を設定するところで止まる
+      VSYNC 割り込みの処理中にリセットする。同じ BIOS の上で起動し直せて、2 回目の起動で VSYNC 割り込みが来る
+      タイマ割り込みの処理中に例外で止まる。「何かキーを押す」の待ちに、実物のキー (AUTOTYPE) が届く。DOSBox-X だけ"""
+    put_ipl(work, 'ISRHLT.BIN', 'IH.IMG')
+    put_ipl(work, 'ISRRST.BIN', 'IR.IMG')
+    put_ipl(work, 'ISRFLT.BIN', 'IF.IMG')
+    shutil.copy2(os.path.join(BUILT, 'VSWAIT.COM'), os.path.join(work, 'VSWAIT.COM'))
+    fresh(work, [t + e for t in ('IH', 'IR', 'IF') for e in ('.OUT', '.LOG', '.CNT')] + ['I0.CNT'])
+    halted = dosenv.run_batch(['VSWAIT.COM', 'VSWAIT.COM R > I0.CNT',
+                               'VBM98.EXE -fdd0 IH.IMG -menukeys 04,15 -log IH.LOG > IH.OUT', 'VSWAIT.COM R > IH.CNT'], 90, core='normal')
+    reset = dosenv.run_batch(['VSWAIT.COM', 'VBM98.EXE -fdd0 IR.IMG -tick -stopafter 150 -peek 00600 -log IR.LOG > IR.OUT'], 90, core='normal')
+    hlog = imgtests.read_lines(work, 'IH.LOG') or []
+    rlog = imgtests.read_lines(work, 'IR.LOG') or []
+    waits = [re.search(r'waits=([0-9A-F]{4})', '\n'.join(imgtests.read_lines(work, n) or [])) for n in ('I0.CNT', 'IH.CNT')]
+    waits = [int(m.group(1), 16) if m else -1 for m in waits]
+    mem = peek(rlog, 0x600) or peek(imgtests.read_lines(work, 'IR.OUT') or [], 0x600)
+    count = mem[0] | mem[1] << 8 if mem else -1
+    for l in hlog + rlog:
+        if 'in service' in l or 'reset (' in l or 'VM menu' in l or 'stopped after' in l:
+            print('  ' + l[:150])
+    print('  VSYNC interrupts after the reset: %d; the host BIOS waited %d times around the halted guest' % (count, waits[1] - waits[0]))
+    checks = [
+        ('halted inside the VSYNC handler: the VM menu opened, answered and went back to DOS',
+         halted and any('exit from the VM menu (guest halted)' in l for l in hlog)),
+        ('halted inside the VSYNC handler: IRQ2 was cleared before the menu',
+         any('the VM menu was opened with interrupts still in service (master 04, slave 00); cleared' in l for l in hlog)),
+        ('halted inside the VSYNC handler: the host BIOS did wait for the VSYNC interrupt', waits[0] >= 0 and waits[1] > waits[0]),
+        ('reset inside the VSYNC handler: the guest started again and ran to -stopafter',
+         reset and sum('reset (guest)' in l for l in rlog) == 1 and any('stopped after 150' in l for l in rlog)),
+        ('reset inside the VSYNC handler: IRQ2 was cleared by the reset',
+         any('the guest was reset with interrupts still in service (master 04, slave 00); cleared' in l for l in rlog)),
+        ('reset inside the VSYNC handler: VSYNC interrupts come after it (50 or more)', count >= 50),
+    ]
+    if dosenv.name() == 'dosboxx':
+        fault = dosenv.run_batch(['AUTOTYPE -w 6 -p 2 esc esc esc', 'VBM98.EXE -fdd0 IF.IMG -log IF.LOG'], 60, core='normal')
+        flog = imgtests.read_lines(work, 'IF.LOG') or []
+        for l in flog:
+            if 'exception' in l or 'PIC master' in l or 'in service' in l:
+                print('  ' + l[:150])
+        checks += [
+            ('exception inside the timer handler: the report shows IRQ0 in service (master ISR=01)',
+             any('PIC master' in l and 'ISR=01,' in l for l in flog)),
+            ('exception inside the timer handler: a real key answers "press any key"', fault and any('back to DOS' in l for l in flog)),
+        ]
+    return report(checks)
 
 
 def test_cpu(work):
@@ -1322,8 +1405,53 @@ def test_vsync(work):
     for name, c in checks:
         print('%s %s' % ('ok  ' if c else 'FAIL', name))
         ok = ok and c
+    ok = vsync_in_service(work) and ok
     print('メニューのあとの VSYNC 割り込み: %s' % ('通過' if ok else '失敗'))
     return ok
+
+
+def vsync_in_service(work):
+    """VSYNC 割り込みの処理中にメニューを開くとき。処理中のままだと、VSYNC 割り込みを待つ BIOS が画面を設定するところで
+    止まる (次の割り込みが同じ優先順位なので届かない)。ゲストのハンドラが EOI を出すまで待ってから開くかを見る。
+    ゲスト (VSYNCH.BIN) は、ハンドラの中に VSYNC 1 回ぶん居座る。-tick を付けない -menuat は、割り込みをゲストへ渡した
+    直後にメニューを開こうとするので、必ず処理中に当たる。ゲストはハンドラの
+    終わりで 8259 の ISR を読む。処理中の割り込みを先に片付けてしまうか、待つ間にモニタが読み出しの対象を変えて
+    しまうと、IRQ2 だけが処理中、という値にならない (BADISR)。メニューを開いた時点はハンドラの終わりの割り込み禁止の中なので、離した
+    符号 (修飾キーと GRPH) があとで届くことも見る"""
+    put_ipl(work, 'VSYNCH.BIN', 'VSH.IMG')
+    tags = ('VSHN', 'VSHM')
+    fresh(work, [t + e for t in tags for e in ('.OUT', '.LOG', '.CNT')] + ['VSH0.CNT'])
+    cmds = ['VSWAIT.COM', 'VSWAIT.COM R > VSH0.CNT']
+    for tag, opt in zip(tags, ('', '-menuat 50 -menukeys 00 ')):
+        cmds += ['VBM98.EXE -fdd0 VSH.IMG %s-stopafter 150 -peek 00600 -log %s.LOG > %s.OUT' % (opt, tag, tag), 'VSWAIT.COM R > %s.CNT' % tag]
+    finished = dosenv.run_batch(cmds, 90, core='normal')
+    waits, got, log = [], {}, {}
+    for name in ('VSH0', ) + tags:
+        m = re.search(r'waits=([0-9A-F]{4})', '\n'.join(imgtests.read_lines(work, name + '.CNT') or []))
+        waits.append(int(m.group(1), 16) if m else -1)
+    for tag in tags:
+        log[tag] = imgtests.read_lines(work, tag + '.LOG') or []
+        got[tag] = peek(log[tag] + (imgtests.read_lines(work, tag + '.OUT') or []), 0x600) or [0] * 16
+        g = got[tag]
+        print('  (%s) VSYNC interrupts %d, wrong ISR %d, keys %d: %s' % (tag, g[0] | g[1] << 8, g[3], g[2],
+                                                                        ' '.join('%02X' % c for c in g[8:8 + min(g[2], 8)])))
+        for l in log[tag]:
+            if 'in service' in l or 'VM menu' in l:
+                print('  ' + l[:150])
+    return report((
+        ('inside the VSYNC handler: batch finished, and both guests ran to -stopafter',
+         finished and all(any('stopped after 150' in l for l in log[t]) for t in tags)),
+        ('inside the VSYNC handler: the menu waited for the end of the handler, then opened and closed',
+         any('the VM menu was opened after waiting for the interrupt handlers of the guest (in service: master 04, slave 00)' in l for l in log['VSHM']) and
+         any('VM menu (hotkey): resumed' in l for l in log['VSHM'])),
+        ('inside the VSYNC handler: the menu used up VSYNC interrupts in the host BIOS (2 more waits than without it)',
+         waits[0] >= 0 and waits[2] - waits[1] == waits[1] - waits[0] + 2),
+        ('inside the VSYNC handler: nearly all the 150 interrupts are VSYNC (140 or more), with or without the menu',
+         all(got[t][0] | got[t][1] << 8 >= 140 for t in tags)),
+        ('inside the VSYNC handler: at its end the guest always read IRQ2, and only it, in service', all(got[t][3] == 0 for t in tags)),
+        ('inside the VSYNC handler: the break codes of CTRL and GRPH reached the guest after the menu',
+         got['VSHN'][2] == 0 and got['VSHM'][2] == 2 and got['VSHM'][8:10] == [0xF4, 0xF3]),
+    ))
 
 
 def test_page0(work):
@@ -1639,21 +1767,11 @@ def test_v86(work):
     return ok
 
 
-def hotkey_run(work, emm):
-    """hotkey の 1 回分。ログのファイルができてから 5 秒後と、その 6 秒後に、NP21/W の窓のメニューから
-    CTRL + GRPH + DEL を送る。(合否の並び, 見出し) を返す"""
-    import threading
+def cad_sender(work, plan):
+    """NP21/W の窓のメニューから CTRL + GRPH + DEL を送る関数と、その結果。plan は (ログのファイル名, 回数) の並びで、
+    ログのファイルができてから 5 秒後に 1 回目、そのあとは 6 秒おきに送り、次の組へ進む"""
     import time
     import np2win
-    tag = 'EMM386' if emm else 'real mode'
-    with open(os.path.join(BUILT, 'SHOTIPL.BIN'), 'rb') as f:
-        img = bytearray(77 * 2 * 8 * 1024)
-        img[0:1024] = f.read()
-    with open(os.path.join(work, 'HK.IMG'), 'wb') as f:
-        f.write(img)
-    for name in ('HK.OUT', 'HK.LOG'):
-        if os.path.exists(os.path.join(work, name)):
-            os.remove(os.path.join(work, name))
     sent = {'n': 0, 'error': None, 'log_at': None}
 
     def send(pid):
@@ -1664,21 +1782,72 @@ def hotkey_run(work, emm):
             ids = np2win.find_ids(hwnd, (np2win.CAD,))
             if np2win.CAD not in ids:
                 raise RuntimeError('メニューの項目が見つからない: %s' % np2win.CAD)
-            # HOSTDRV の上で DOS が開いているファイルは中身を読めないが、できたことは分かる
-            end = time.monotonic() + 170
-            while not os.path.exists(os.path.join(work, 'HK.LOG')):
-                if time.monotonic() > end:
-                    raise RuntimeError('ログのファイルができない')
-                time.sleep(0.5)
-            sent['log_at'] = time.monotonic()
-            time.sleep(5)
-            for i in range(2):
-                np2win.ctrl_grph_del(hwnd, ids)
-                sent['n'] += 1
-                time.sleep(6)
+            for log, times in plan:
+                # HOSTDRV の上で DOS が開いているファイルは中身を読めないが、できたことは分かる
+                end = time.monotonic() + (60 if sent['log_at'] else 170)
+                while not os.path.exists(os.path.join(work, log)):
+                    if time.monotonic() > end:
+                        raise RuntimeError('ログのファイルができない: %s' % log)
+                    time.sleep(0.5)
+                sent['log_at'] = time.monotonic()
+                time.sleep(5)
+                for i in range(times):
+                    np2win.ctrl_grph_del(hwnd, ids)
+                    sent['n'] += 1
+                    time.sleep(6)
         except Exception as e:      # 試験の項目として出す
             sent['error'] = str(e)
 
+    return sent, send
+
+
+def hotkey_in_service(work):
+    """実物のキーで押したホットキーが、ゲストの割り込みの処理中に当たったとき。DEL を終了のホットキーにして
+    (-stopkey 39)、終了の確認を開かせる。VSYNC 割り込みを待つ BIOS (tests/boot/vswait.S) の上で走らせる。
+      HH: 最初の VSYNC 割り込みのハンドラの中で、キーが 2 つ届いてからさらに VSYNC 20 回ぶん居座るゲスト (VSYNCK.BIN)。
+          DEL は必ずその間に当たる。確認は、ハンドラが終わるのを待って開く。取り消すと続きが動き、離した符号も届く
+      HI: ハンドラから戻らないゲスト (ISRIPL.BIN)。1 回目は待ったままになり、もう 1 回押すと、処理中の割り込みを
+          片付けて開く。Y と答えて終わる"""
+    put_ipl(work, 'VSYNCK.BIN', 'HH.IMG')
+    put_ipl(work, 'ISRIPL.BIN', 'HI.IMG')
+    shutil.copy2(os.path.join(BUILT, 'VSWAIT.COM'), os.path.join(work, 'VSWAIT.COM'))
+    fresh(work, ('HH.OUT', 'HH.LOG', 'HI.OUT', 'HI.LOG'))
+    sent, send = cad_sender(work, (('HH.LOG', 1), ('HI.LOG', 2)))
+    finished = dosenv.run_batch(['VSWAIT.COM',
+                                 'VBM98.EXE -fdd0 HH.IMG -stopkey 39 -menukeys 00 -stopafter 300 -peek 00600 -log HH.LOG > HH.OUT',
+                                 'VBM98.EXE -fdd0 HI.IMG -stopkey 39 -menukeys 15 -tick -stopafter 3000 -log HI.LOG > HI.OUT'],
+                                180, core='normal', during=send)
+    hh, hi = (imgtests.read_lines(work, n) or [] for n in ('HH.LOG', 'HI.LOG'))
+    if sent['error']:
+        print('  ' + sent['error'])
+    for l in hh + hi:
+        if 'in service' in l or 'GRPH+STOP' in l or 'stopped after' in l or 'keys taken' in l:
+            print('  ' + l[:150])
+    mem = peek(hh, 0x600) or [0] * 16
+    print('  (HH) VSYNC interrupts %d, wrong ISR %d, keys %d: %s' % (mem[0] | mem[1] << 8, mem[3], mem[2],
+                                                                    ' '.join('%02X' % c for c in mem[8:8 + min(mem[2], 8)])))
+    return (
+        ('in service: batch finished; CTRL + GRPH + DEL was sent once, then twice', finished and sent['n'] == 3 and not sent['error']),
+        ('in service: the exit confirmation waited for the end of the VSYNC handler, and was cancelled',
+         any('the exit confirmation was opened after waiting for the interrupt handlers of the guest (in service: master 04, slave 00)' in l for l in hh) and
+         any('GRPH+STOP: cancelled' in l for l in hh)),
+        ('in service: the guest went on to -stopafter, and at the end of its handler it always read IRQ2, and only it, in service',
+         any('stopped after 300' in l for l in hh) and mem[0] | mem[1] << 8 >= 290 and mem[3] == 0),
+        ('in service: the guest saw GRPH and CTRL pressed, then released', mem[2] == 4 and sorted(mem[8:10]) == [0x73, 0x74] and mem[10:12] == [0xF4, 0xF3]),
+        ('in service: a handler that never ends: the second press opened the confirmation, with IRQ2 cleared',
+         any('the exit confirmation was opened with interrupts still in service (master 04, slave 00); cleared' in l for l in hi) and
+         any('exit by the hotkey' in l for l in hi) and not any('stopped after' in l for l in hi)),
+    )
+
+
+def hotkey_run(work, emm):
+    """hotkey の 1 回分。ログのファイルができてから 5 秒後と、その 6 秒後に、NP21/W の窓のメニューから
+    CTRL + GRPH + DEL を送る。(合否の並び, 見出し) を返す"""
+    import time
+    tag = 'EMM386' if emm else 'real mode'
+    put_ipl(work, 'SHOTIPL.BIN', 'HK.IMG')
+    fresh(work, ('HK.OUT', 'HK.LOG'))
+    sent, send = cad_sender(work, (('HK.LOG', 2),))
     finished = dosenv.run_batch(['VBM98.EXE -fdd0 HK.IMG -tick -stopafter 4000 -log HK.LOG > HK.OUT'],
                                 240, core='normal', emm=emm, during=send)
     took = time.monotonic() - sent['log_at'] if sent['log_at'] else None
@@ -1707,7 +1876,8 @@ def hotkey_run(work, emm):
 def test_hotkey(work):
     """実物のキー (キーボード割り込み) で押したホットキー。NP21/W の窓のメニューから CTRL + GRPH + DEL を送り、
     モニタがスキャンコードを読み捨てる経路 (vbm_r0.c の kbd_irq・kbd_wait_release) を通す。ほかの試験は
-    開発用の -menuat などで開くので、この経路を通らない。リアルモードと EMM386 の下の 2 とおり"""
+    開発用の -menuat などで開くので、この経路を通らない。リアルモードと EMM386 の下の 2 とおり。
+    ゲストの割り込みの処理中に押した場合は hotkey_in_service"""
     if dosenv.name() != 'np21w':
         print('ホットキー: NP21/W でだけ走らせる (窓のメニューからハードウェアの段のキーを送る)')
         return True
@@ -1716,6 +1886,7 @@ def test_hotkey(work):
         for name, c in hotkey_run(work, emm):
             print('%s %s' % ('ok  ' if c else 'FAIL', name))
             ok = ok and c
+    ok = report(hotkey_in_service(work)) and ok
     print('ホットキー: %s' % ('通過' if ok else '失敗'))
     return ok
 

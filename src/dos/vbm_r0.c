@@ -84,6 +84,10 @@ u8 kbd_pending;                 /* ゲストがまだ読んでいないスキャ
 u8 kbd_code;
 u8 kbd_stop_alt, kbd_shot_alt;
 u8 kbd_hot;
+u16 hot_wait, hot_isr;
+static u8 hot_real;             /* 待っているのは実物のキーで押したホットキー (抜けるときに kbd_hot に入れる) */
+static u8 hot_sel[2];           /* ゲストが選んでいる、8259 の読み出しの対象 (OCW3 の値。マスタ、スレーブ) */
+static u8 hot_trap, hot_was[2]; /* ポート 00h と 08h をトラップしてあるか。する前の状態 (マスタ、スレーブ) */
 /* 0 = なし、1 = 次のハードウェア割り込みで戻り先を差し替える (vbm.h)、2 = 差し替えてあって、戻ってくるのを待っている */
 u8 kbd_feed_wait;
 u8 kbd_wr_last[2][KBD_WR_KEEP];
@@ -270,8 +274,8 @@ u16 kbd_note(u8 sc)
 
 /*
  * キーボード割り込み。ホットキーを見るためにスキャンコードをここで読んでしまうので、ゲストには
- * ポート 41h/43h のトラップで同じ値を見せる (mon_on_in)。ホットキーはゲストに渡さず、戻り値で
- * mon_run を抜ける。0 を返したらゲストへ反射する
+ * ポート 41h/43h のトラップで同じ値を見せる (mon_on_in)。ホットキーならゲストに渡さず、その X_HOTKEY_* を返す。
+ * 0 を返したらゲストへ反射する
  */
 static u16 kbd_irq(void)
 {
@@ -284,12 +288,76 @@ static u16 kbd_irq(void)
         kbd_ack();
         eoi(IRQ_FIRST + 1);
         kbd_wait_release((u8)(sc & ~SC_BREAK));
-        kbd_hot = 1;
         return x;
     }
     kbd_code = sc;
     kbd_pending = 1;
     return 0;
+}
+
+/* 8259 の処理中の割り込み (ISR) を読み、読み出しの対象を sel に戻す */
+static u8 pic_isr(u8 cmd, u8 sel)
+{
+    u8 v;
+
+    mon_out8(cmd, 0x0B);
+    v = mon_in8(cmd);
+    mon_out8(cmd, sel);
+    return v;
+}
+
+static void hot_end(void)
+{
+    hot_wait = 0;
+    if (hot_trap) {
+        mon_trap_port_r0(PIC_M_CMD, hot_was[0]);
+        mon_trap_port_r0(PIC_S_CMD, hot_was[1]);
+        hot_trap = 0;
+    }
+}
+
+/*
+ * ホットキー x で抜けてよいか。処理中の割り込みが無ければ x を返す。あれば 0 を返し、ゲストに続きを実行させて、
+ * 割り込みのハンドラが EOI を出すのを待つ (vbm.h の hot_wait)。待つ間だけ、EOI のポート (マスタ 00h、スレーブ 08h) を
+ * トラップする。待っている間にもう一度来たら、終わらないハンドラと見て、処理中のままでも x を返す (残りはホスト側が
+ * 片付ける)。リセットは、ゲストが続きを実行しないので待たない。
+ * 8259 の読み出しの対象は読み出せない。待ち始めは、起動時の値 (IRR。0Ah) と見ておく
+ */
+static u16 hot_leave(u16 x, u8 real)
+{
+    u8 m, s;
+
+    if (x != X_HOTKEY_RESET && !hot_wait) {
+        hot_sel[0] = hot_sel[1] = 0x0A;
+        m = pic_isr(PIC_M_CMD, hot_sel[0]);
+        s = pic_isr(PIC_S_CMD, hot_sel[1]);
+        if (m | s) {
+            hot_isr = (u16)(((u16)m << 8) | s);
+            hot_wait = x;
+            hot_real = real;
+            if (!hot_trap) {
+                hot_was[0] = mon_trap_port_r0(PIC_M_CMD, 1);
+                hot_was[1] = mon_trap_port_r0(PIC_S_CMD, 1);
+                hot_trap = 1;
+            }
+            return 0;
+        }
+    }
+    hot_end();
+    kbd_hot = real;
+    return x;
+}
+
+/* EOI が出たあとに呼ぶ。待っているホットキーがあり、処理中の割り込みが無くなっていれば、それを返す */
+static u16 hot_poll(void)
+{
+    u16 x = hot_wait;
+
+    if (!x || pic_isr(PIC_M_CMD, hot_sel[0]) || pic_isr(PIC_S_CMD, hot_sel[1]))
+        return 0;
+    hot_end();
+    kbd_hot = hot_real;
+    return x;
 }
 
 /*
@@ -339,7 +407,7 @@ u16 mon_on_int(u8 vec, struct mon_vframe *f, struct mon_gregs *r)
         if (vec == IRQ_FIRST + 1) {
             x = kbd_irq();
             if (x)
-                return x;
+                return hot_leave(x, 1);
         }
         if (vec == IRQ_FIRST && dev_tick && guest_imr0) {
             /* ゲストは IRQ0 を閉じているつもりなので渡さない。数えるだけ */
@@ -350,7 +418,7 @@ u16 mon_on_int(u8 vec, struct mon_vframe *f, struct mon_gregs *r)
             }
             if (dev_menu_at && dev_now() >= dev_menu_at) {
                 dev_menu_at = 0;
-                return X_HOTKEY_MENU;
+                return hot_leave(X_HOTKEY_MENU, 0);
             }
             if (dev_log_every && ++log_count >= dev_log_every) {
                 log_count = 0;
@@ -387,13 +455,10 @@ u16 mon_on_int(u8 vec, struct mon_vframe *f, struct mon_gregs *r)
         dev_shot_i++;
         return X_HOTKEY_SHOT;
     }
-    if (dev_menu_at && vec >= IRQ_FIRST + 2 && vec <= IRQ_LAST && dev_now() >= dev_menu_at) {
-        /*
-         * 開発用: ゲストのハンドラに入る形 (反射済み) にしてからメニューへ抜ける。戻ればハンドラが動くので
-         * 割り込みは失われない。IRQ0・1 のときは ISR がホストのキーボード割り込み (IRQ1) を塞ぐので IRQ2 以降だけ
-         */
+    if (dev_menu_at && vec >= IRQ_FIRST && vec <= IRQ_LAST && dev_now() >= dev_menu_at) {
+        /* 開発用: 割り込みを渡した直後なので必ず処理中で、このハンドラが EOI を出した所でメニューへ抜ける */
         dev_menu_at = 0;
-        return X_HOTKEY_MENU;
+        return hot_leave(X_HOTKEY_MENU, 0);
     }
     return 0;
 }
@@ -726,6 +791,21 @@ u16 mon_on_out(u16 port, u8 size, u32 val)
     if (port == 0x02 || port == 0x0A)
         log_io(2, port, 1, mon_in8(port));
     /*
+     * ホットキーを待っている間の、8259 への書き込み (hot_leave)。ビット 4・3 が 0 のものが OCW2 (EOI)。抜けるときは IP が
+     * 進まず、ゲストは再開後に同じ EOI をもう一度出すが、処理中の割り込みはもう無いので何も起きない。ICW1 (ビット 4) は
+     * 読み出しの対象を IRR に戻す。そのあと ICW の残りが来るまでは、8259 に OCW3 を書いてはいけない
+     */
+    if (hot_trap && size == 1 && (port == PIC_M_CMD || port == PIC_S_CMD)) {
+        if (!hot_wait)
+            hot_end();
+        else if (v & 0x10)
+            hot_sel[port == PIC_S_CMD] = 0x0A;
+        else if ((v & 0x0A) == 0x0A)
+            hot_sel[port == PIC_S_CMD] = (u8)(0x08 | (v & 3));
+        else if (!(v & 0x08))
+            return hot_poll();
+    }
+    /*
      * 持ち越したスクリーンショット (vbm.h の shot_wait)。モードの bit 7 が 0 ならチャージャーは止まっていて、
      * プレーンの中身が読める。bit 7 が 1 で bit 6 も 1 (RMW) のときも GRCG だけなら読めるが、EGC の拡張モードでは
      * 読めないので、止まるまで待つ (design.md §12)。0 以外を返すと IP が進まず、ゲストは再開後に同じ OUT を
@@ -777,7 +857,7 @@ u16 mon_on_hook(u8 id, struct mon_vframe *f, struct mon_gregs *r)
         if (vec >= IRQ_FIRST && vec <= IRQ_LAST)
             eoi((u8)vec);
         pop_iret(f);
-        return 0;
+        return hot_poll();
     default:
         return X_FAULT;
     }
