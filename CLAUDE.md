@@ -68,6 +68,14 @@ DOS 向けにビルドして DOS 上で走らせる。ビルドは `ia16-elf-gcc
   2 つのドライブに入れたときにどちらも写しを持たないこと（DOSBox-X だけ）も見る。`src/dos/imgcache.c`、`vbm98.c` の
   イメージの出し入れ（`vm_mount`・`vm_eject`・`hold_image`・`vm_media_changed`）、`menu.c` のディスク交換の呼び出し、
   `src/core/dimg.c` のファイルの読み書きを変えたら走らせる
+- `media`: VM メニューでドライブの中身を変えたことが、FDC の割り込み（2HD から起動したら INT 13h、2DD なら INT 12h）として
+  ゲストに届くこと（design.md §9）。試験用の IPL（`tests/boot/mediaipl.S`）が、届いた回数と、そのときの結果領域の ST0 を
+  記録する。入れ替え・取り出し・空のドライブへの挿入・両方のドライブ・何も変えないとき・読めないファイルを選んだとき、
+  ゲストがマスクしている間は来ないこと、元のハンドラを呼ばずに自分で FDC に理由を尋ねるハンドラ（`MEDIAOWN.BIN`）が答えを
+  受け取ること、渡していないときに元のハンドラを呼ぶと ROM へ進んで戻ること、ホストが INT 13h を横取りしている場合を見る。
+  NP21/W では EMM386 の下でも 2 場面。実物の FDC の割り込みは起こしていない。`vbm98.c` の `vm_media_changed`・`media_ready`・
+  `media_take`・`feed_keys`・`inject_next`、`vbm_r0.c` の `fdc_in`・`fdc_out` と FDC の割り込みの印、`guest_memory` のベクタの
+  扱い、`menu.c` の `disk_change` を変えたら走らせる
 - `mon`: モニタ核の試験（保護モード・仮想86モード・ページング・V30 の命令の代行、リアルモードへ戻ったときに FS・GS や
   32 ビットのレジスタの上位、GDTR が元のままであること）。`src/mon/` を変えたら走らせる
 - `boot`: 本体 `VBM98.EXE` で試験用の IPL を起動し、INT 1Bh の往復（転送先が 64KB 境界をまたぐ読み込みと、VRAM への読み込みを含む）、`-dipsw` / `-memsw`（`*` の桁を含む）の反映、

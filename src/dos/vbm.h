@@ -198,6 +198,26 @@ extern u16 rdtsc_rom_n;
 extern u16 iotrap_guest[IOTRAP_MAX], iotrap_host[IOTRAP_MAX];
 extern u8 iotrap_n;
 
+/*
+ * FDC の割り込み (INT 12h = 640KB インタフェース、13h = 1MB インタフェース。添字は番号 - 12h)。ゲストのベクタはどちらも
+ * 横取り印にする (design.md §9)。ホストが媒体の入れ替えとして渡した割り込み (fdc_given が立っている間) は VBM98 が
+ * 受けて戻り、実物の FDC の割り込みは fdc_rom の先 (本体の ROM のハンドラ。[0] = オフセット、[1] = セグメント) へ
+ * 進める。ホストのベクタが RAM を指していたときは fdc_rom が 0 で、ほかの印と同じく EOI を出して戻る
+ */
+extern u8 fdc_given;
+extern u16 fdc_rom[2][2];
+extern u16 fdc_passed;      /* ROM へ進めた回数 */
+/*
+ * 元のハンドラを呼ばず、自分で FDC に割り込みの理由を尋ねるハンドラがある (design.md §12)。実物の FDC は割り込みを
+ * 上げていないので、渡した割り込みの理由は VBM98 が答える: fdc_ask が立っている間、ゲストが使っているほうの
+ * インタフェース (fdc_port から) の状態・データ・制御のポートを、実物に通さずに受ける (vbm_r0.c の fdc_in・fdc_out)。
+ * 答えるのは SENSE INTERRUPT STATUS (08h) だけで、ほかのコマンドには「無効」(80h) を返す
+ */
+extern u8 fdc_ask;
+extern u16 fdc_port;        /* 状態のポート: 90h (1MB) か C8h (640KB)。+2 がデータ、+4 が制御 */
+extern u8 fdc_pend;         /* 理由 (fdc_st0) を、まだ誰も受け取っていない */
+extern u8 fdc_st0;
+extern u8 fdc_left;         /* 読まれていない結果のバイト数 */
 /* 横取り印で受けたベクタの回数 (ring 0 側が数える) */
 extern u16 vec_hits[HOOK_VEC_MAX];
 /* 開発用: ハードウェア割り込み (ベクタ 08h〜17h) がモニタに届いた回数 */
@@ -275,7 +295,8 @@ u16 kbd_note(u8 sc);
 /* ---- ホスト世界の仮想マシン操作 (vbm98.c)。メニュー (menu.c) から呼ぶ ---- */
 FARTEXT int __far vm_mount(int unit, const char *path, u16 index, int quiet);   /* 0 で成功。前に入っていたイメージは閉じる。index は D88 の中のディスク (1 から。0 は 1) */
 FARTEXT void __far vm_eject(int unit);
-FARTEXT void __far vm_media_changed(int unit);   /* ゲストが動いている間にドライブの中身を変えたあとで呼ぶ */
+/* ゲストが動いている間にドライブの中身を変えたあとで呼ぶ。had は、変える前にイメージが入っていたか */
+FARTEXT void __far vm_media_changed(int unit, int had);
 FARTEXT const char * __far vm_drive_name(int unit);                   /* 入っているイメージのパス (複数ディスクの D88 なら ",<番号>" 付き)。空なら "" */
 /* path の D88 に連なるディスクの名前を names (DIMG_D88_NAME バイト × max) に入れ、枚数を返す。D88 でなければ 1、開けなければ 0 */
 FARTEXT u16 __far vm_disk_list(const char *path, char *names, u16 max);

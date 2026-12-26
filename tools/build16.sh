@@ -276,6 +276,12 @@ ls -l "$out/TEXT20D.BIN" | awk '{print $5, "bytes  TEXT20D.BIN"}'
 ia16-elf-gcc -c "$root/tests/boot/memipl.S" -o "$out/memipl.o"
 ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/MEMIPL.BIN" "$out/memipl.o"
 ls -l "$out/MEMIPL.BIN" | awk '{print $5, "bytes  MEMIPL.BIN"}'
+ia16-elf-gcc -c "$root/tests/boot/mediaipl.S" -o "$out/mediaipl.o"
+ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/MEDIAIPL.BIN" "$out/mediaipl.o"
+ls -l "$out/MEDIAIPL.BIN" | awk '{print $5, "bytes  MEDIAIPL.BIN"}'
+ia16-elf-gcc -c -DOWN "$root/tests/boot/mediaipl.S" -o "$out/mediaown.o"
+ia16-elf-ld -Ttext=0 --oformat=binary -o "$out/MEDIAOWN.BIN" "$out/mediaown.o"
+ls -l "$out/MEDIAOWN.BIN" | awk '{print $5, "bytes  MEDIAOWN.BIN"}'
 ia16-elf-gcc -c "$root/tests/boot/planerd.S" -o "$out/planerd.o"
 ia16-elf-ld -Ttext=0x100 --oformat=binary -o "$out/PLANERD.COM" "$out/planerd.o"
 ls -l "$out/PLANERD.COM" | awk '{print $5, "bytes  PLANERD.COM"}'

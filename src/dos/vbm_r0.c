@@ -11,6 +11,12 @@
 #define IRQ_LAST  0x17
 
 u16 vec_hits[HOOK_VEC_MAX];
+u8 fdc_given;
+u16 fdc_rom[2][2];
+u16 fdc_passed;
+u8 fdc_ask, fdc_pend, fdc_st0, fdc_left;
+u16 fdc_port;
+static u8 fdc_res[2];       /* 後ろから順に読ませる */
 u16 irq_hits[16];
 struct evlog evlog[EVLOG_SIZE];
 u16 evlog_n;
@@ -627,9 +633,46 @@ static u8 dma_in(u16 port, u16 *v)
     return 0;
 }
 
+/* 状態: 結果があれば RQM・DIO・CB、なければ RQM だけ (コマンド待ち) */
+static u8 fdc_in(u16 port, u16 *v)
+{
+    if (port == fdc_port) {
+        *v = fdc_left ? 0xD0 : 0x80;
+        return 1;
+    }
+    if (port != (u16)(fdc_port + 2))
+        return 0;
+    *v = 0xFF;
+    if (fdc_left) {
+        *v = fdc_res[--fdc_left];
+        /* ハンドラが戻ったあとで尋ねてきたゲストには、「もう理由は無い」を読むまで答える */
+        if (*v == 0x80 && !fdc_left && !fdc_given)
+            fdc_ask = 0;
+    }
+    return 1;
+}
+
+static u8 fdc_out(u16 port, u8 v)
+{
+    if (port == (u16)(fdc_port + 2)) {
+        if (v == 0x08 && fdc_pend) {
+            fdc_pend = 0;
+            fdc_res[1] = fdc_st0;
+            fdc_res[0] = 0;         /* PCN。準備の変化のときの実物の値は未確認 */
+            fdc_left = 2;
+        } else {
+            fdc_res[0] = 0x80;
+            fdc_left = 1;
+        }
+        return 1;
+    }
+    return port == fdc_port || port == (u16)(fdc_port + 4);
+}
+
 /*
  * トラップしているポートはキーボード (41h/43h)、表示系と VSYNC 割り込みの許可 (64h) の写し、DIP スイッチ、-iotrap の読み替え元、
- * トレース用 (-traceio)。読み替え (iotrap_map) を先に通し、あとの処理は読み替えた先のポートで行う。
+ * FDC (90h〜94h、C8h〜CCh。fdc_ask のとき以外は素通し)、トレース用 (-traceio)。読み替え (iotrap_map) を先に通し、
+ * あとの処理は読み替えた先のポートで行う。
  * 記録に残すのはゲストが指したポート。32 ビットの I/O は下位 16 ビットだけ通す (32 ビットのシフトは
  * ring 0 の C で書けない)
  */
@@ -639,7 +682,7 @@ u16 mon_on_in(u16 port, u8 size, u32 *val)
     u16 gport = port;
 
     port = iotrap_map(port);
-    if (size == 1 && dma_in(port, &v)) {
+    if (size == 1 && (dma_in(port, &v) || (fdc_ask && fdc_in(port, &v)))) {
         *val = v;
         log_io(0, gport, size, v);
         return 0;
@@ -674,7 +717,7 @@ u16 mon_on_out(u16 port, u8 size, u32 val)
 
     log_io(1, port, size, v);
     port = iotrap_map(port);
-    if (size == 1 && dma_out(port, (u8)v))
+    if (size == 1 && (dma_out(port, (u8)v) || (fdc_ask && fdc_out(port, (u8)v))))
         return 0;
     /*
      * 表示系の写し (スクリーンショットで色を当てるため。書き込みは実機へも通す)。6Ah は 00h/01h が 16 色
@@ -851,6 +894,23 @@ u16 mon_on_hook(u8 id, struct mon_vframe *f, struct mon_gregs *r)
          * ハードウェア割り込みなら EOI を出し、そのまま戻る
          */
         vec = (u16)(((u16)f->eip - HOOK_VEC_OFF) >> 2);
+        if (vec == 0x12 || vec == 0x13) {
+            const u16 *rom = fdc_rom[vec - 0x12];
+
+            if (fdc_given) {
+                /* 割り込みコントローラを通していないので、EOI は要らない。元の BIOS なら、ここで理由を受け取っている */
+                fdc_pend = 0;
+                pop_iret(f);
+                return hot_poll();
+            }
+            if (rom[0] | rom[1]) {
+                fdc_passed++;
+                fdc_ask = 0;
+                f->eip = (f->eip & 0xFFFF0000UL) | rom[0];
+                f->cs = rom[1];
+                return 0;
+            }
+        }
         if (vec < HOOK_VEC_MAX && vec_hits[vec] != 0xFFFF)
             vec_hits[vec]++;
         log_ev((u8)vec, EV_HOOKVEC, f, (u16)r->eax);

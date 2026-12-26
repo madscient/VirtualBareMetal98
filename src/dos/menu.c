@@ -340,6 +340,19 @@ static FARTEXT void __far do_shot(void)
     }
 }
 
+/*
+ * ドライブの中身を選ばせ、変わったらゲストに知らせる。選び直さずに抜けても、読めないファイルを入れようとしたあとなら
+ * 前のイメージは出ている (vm_mount)。空のドライブから「取り出した」ときは、何も変わっていない
+ */
+static FARTEXT void __far disk_change(int unit)
+{
+    int had = vm_drive_name(unit)[0] != 0;
+    int chosen = disk_select(unit);
+
+    if (vm_drive_name(unit)[0] ? chosen : had)
+        vm_media_changed(unit, had);
+}
+
 FARTEXT int __far menu_main(void)
 {
     int rc = MENU_RESUME;
@@ -355,13 +368,11 @@ FARTEXT int __far menu_main(void)
         ch = UI_KEY_CH(k);
         if (sc == UI_SC_ESC || ch == 0x1B)
             break;
-        if (sc == UI_SC_1 || ch == '1') {
-            if (disk_select(0))
-                vm_media_changed(0);
-        } else if (sc == UI_SC_2 || ch == '2') {
-            if (disk_select(1))
-                vm_media_changed(1);
-        } else if (sc == UI_SC_3 || ch == '3')
+        if (sc == UI_SC_1 || ch == '1')
+            disk_change(0);
+        else if (sc == UI_SC_2 || ch == '2')
+            disk_change(1);
+        else if (sc == UI_SC_3 || ch == '3')
             do_shot();
         else if ((sc == UI_SC_4 || ch == '4') && confirm(T_CONFIRM_EXIT)) {
             rc = MENU_EXIT;
@@ -379,8 +390,7 @@ FARTEXT void __far menu_disk(int unit)
 {
     ui_open();
     ui_flush_keys();
-    if (disk_select(unit))
-        vm_media_changed(unit);
+    disk_change(unit);
     ui_close();
 }
 

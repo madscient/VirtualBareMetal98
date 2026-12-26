@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """DOS 向けにビルドした試験プログラムを DOS 上で走らせる。
 
-    python tests/run_dos_tests.py [img] [fdb] [fdmem] [mon] [boot] [hook] [msdos] [nfdid] [boot2dd] [d88] [blank] [profile] [shot] [con] [isr] [cpu] [menu] [vsync] [page0] [wrap] [kdefer] [hotmod] [keys] [hotkey] [v86]
+    python tests/run_dos_tests.py [img] [fdb] [fdmem] [media] [mon] [boot] [hook] [msdos] [nfdid] [boot2dd] [d88] [blank] [profile] [shot] [con] [isr] [cpu] [menu] [vsync] [page0] [wrap] [kdefer] [hotmod] [keys] [hotkey] [v86]
 
     img      ディスクイメージ層。int が 16 ビットの環境でもホスト OS 上と同じ結果になるか
     fdb      INT 1Bh の意味論 (fdbios)。同上
     fdmem    イメージの写しを拡張メモリに持つ経路。上の 2 つを写しを通す版で走らせ、本体で読み書きとディスク交換を見る
+    media    VM メニューでの媒体の入れ替えが、FDC の割り込みとしてゲストに届くか
     mon      モニタ核。保護モード・仮想86モード・ページング・V30 の命令の代行
     boot     本体 (VBM98.EXE)。試験用の IPL を起動し、INT 1Bh の読み書き、スイッチ、リセットなどを見る
     hook     ホストの割り込みが横取りされている状態での起動 (ROM の入口の追跡、拡張メモリ量)
@@ -2321,7 +2322,147 @@ def test_fdmem(work):
     return ok
 
 
-TESTS = (('img', 'IMGDUMP.EXE', test_img), ('fdb', 'FDBTEST.EXE', test_fdb), ('fdmem', 'VBM98.EXE', test_fdmem), ('mon', 'MONPROBE.EXE', test_mon), ('boot', 'VBM98.EXE', test_boot),
+def media_dir(work, sub, images):
+    """media の 1 場面のフォルダを作る。images は {名前: 中身}"""
+    d = os.path.join(work, sub)
+    os.makedirs(d, exist_ok=True)
+    for name in os.listdir(d):
+        os.remove(os.path.join(d, name))
+    for name, blob in images.items():
+        with open(os.path.join(d, name), 'wb') as f:
+            f.write(blob)
+    shutil.copy2(os.path.join(BUILT, 'VBM98.EXE'), os.path.join(d, 'VBM98.EXE'))
+    return d
+
+
+def test_media(work):
+    """VM メニューでドライブの中身を変えたことが、実物と同じく FDC の割り込みとしてゲストに届くか (design.md §9)。
+    試験用の IPL (tests/boot/mediaipl.S) が INT 12h・13h の回数と、そのときの結果領域の ST0 を記録する。場面ごとに
+    フォルダを分け (ファイル選択の一覧を決めるため)、1 本のバッチで続けて走らせる"""
+    with open(os.path.join(BUILT, 'MEDIAIPL.BIN'), 'rb') as f:
+        ipl = f.read()
+    with open(os.path.join(BUILT, 'MEDIAOWN.BIN'), 'rb') as f:
+        own = f.read()
+    assert len(ipl) == len(own) == 512 and ipl[2] == own[2] == 0
+    shutil.copy2(os.path.join(BUILT, 'HOSTTSR.COM'), os.path.join(work, 'HOSTTSR.COM'))
+
+    def hd(boot, mode=0):
+        img = bytearray(77 * 2 * 8 * 1024)
+        if boot:
+            img[0:512] = ipl[:2] + bytes((mode,)) + ipl[3:]
+        return img
+
+    def dd(boot):
+        img = bytearray(80 * 2 * 8 * 512)
+        if boot:
+            img[0:512] = ipl
+        return img
+
+    def with_own(img):
+        img[0:512] = own
+        return img
+
+    # 一覧は「取り出す」、「..」、A.IMG、B.IMG の順。下へ 3 回で B.IMG
+    pick_b, eject = '3D,3D,3D,1C,1C', '1C,1C'
+    # 名前、説明、イメージ、起動時にドライブ 1 に入れるか、キー、記録が入るイメージ、期待する割り込み (ベクタ、ST0)
+    two = {'A.IMG': hd(True), 'B.IMG': hd(False)}
+    scenes = (
+        ('MDA', 'drive 0 changed', two, False, '01,' + pick_b, 'B.IMG', [(0x13, 0xC8), (0x13, 0xC0)]),
+        ('MDB', 'drive 1 ejected', two, True, '02,' + eject, 'A.IMG', [(0x13, 0xC9)]),
+        ('MDC', 'a disk put into the empty drive 1', two, False, '02,' + pick_b, 'A.IMG', [(0x13, 0xC1)]),
+        ('MDD', 'drive 1 ejected and drive 0 changed in one menu', two, True, '02,' + eject + ',01,' + pick_b, 'B.IMG',
+         [(0x13, 0xC8), (0x13, 0xC0), (0x13, 0xC9)]),
+        ('MDE', 'nothing changed (the menu opened, ESC in the disk list, closed)', two, True, '02,00', 'A.IMG', []),
+        ('MDF', 'the empty drive 1 "ejected"', two, False, '02,' + eject, 'A.IMG', []),
+        ('MDG', 'drive 0 changed while the guest keeps the interrupt masked', {'A.IMG': hd(True, 1), 'B.IMG': hd(False)},
+         False, '01,' + pick_b, 'B.IMG', [(0x13, 0xC8), (0x13, 0xC0)]),
+        ('MDH', 'booted from 2DD (640KB interface), drive 0 changed', {'A.IMG': dd(True), 'B.IMG': dd(False)},
+         False, '01,' + pick_b, 'B.IMG', [(0x12, 0xC8), (0x12, 0xC0)]),
+        # ハンドラが元の BIOS を呼ばず、自分で FDC に割り込みの理由を尋ねるソフト。640KB インタフェースのポートは、
+        # DOSBox-X には無い (FFh に読める)。両用の FDC が 1MB 側になっている実機でも、同じになるはず (推測)
+        ('MDJ', 'a handler that asks the FDC itself, drive 0 changed', {'A.IMG': with_own(hd(False)), 'B.IMG': hd(False)},
+         False, '01,' + pick_b, 'B.IMG', [(0x13, 0xC8), (0x13, 0xC0)]),
+        ('MDK', 'a handler that asks the FDC itself, booted from 2DD, drive 0 changed',
+         {'A.IMG': with_own(dd(False)), 'B.IMG': dd(False)}, False, '01,' + pick_b, 'B.IMG', [(0x12, 0xC8), (0x12, 0xC0)]),
+        # B.IMG はイメージとして読めないファイル。入れようとして失敗すると、前に入っていたものは出ている
+        ('MDI', 'a file that is not a disk image picked for drive 1', {'A.IMG': hd(True), 'B.IMG': bytes(5000), 'C.IMG': hd(False)},
+         'C.IMG', '02,' + pick_b + ',00', 'A.IMG', [(0x13, 0xC9)]),
+        ('MDT', 'INT 13h hooked in the host, drive 0 changed', two, False, '01,' + pick_b, 'B.IMG', [(0x13, 0xC8), (0x13, 0xC0)]),
+    )
+    # NP21/W では、EMM386 (VCPI) の下でも同じ 2 場面 (元の BIOS を呼ぶハンドラと、自分で FDC に尋ねるハンドラ)
+    emm = ()
+    if dosenv.name() == 'np21w':
+        emm = tuple((e, 'under EMM386: ' + s[1]) + s[2:] for e, s in
+                    (('MEA', scenes[0]), ('MEK', next(s for s in scenes if s[0] == 'MDK'))))
+    else:
+        print('  EMM386 の下の場面は見ていない (NP21/W だけ)')
+    batches = {False: [], True: []}
+    for sub, _, images, second, keys, _, _ in scenes + emm:
+        batch = batches[sub.startswith('ME')]
+        media_dir(work, sub, images)
+        if sub == 'MDT':
+            batch.append('HOSTTSR.COM F')
+        fdd1 = ' -fdd1 %s' % (second if isinstance(second, str) else 'B.IMG') if second else ''
+        # 閉じたあと、IPL が止まるとまたメニューが開くので「4 (終了)、Y」と答える
+        batch += ['CD ' + sub,
+                  'VBM98 -fdd0 A.IMG%s -tick -menuat 50 -menukeys %s,00,04,15 -log M.LOG > M.OUT' % (fdd1, keys), 'CD ..']
+        assert len(batch[-2]) <= 117
+    checks = [('batch finished', dosenv.run_batch(batches[False], 300, core='normal'))]
+    if emm:
+        checks.append(('batch finished under EMM386', dosenv.run_batch(batches[True], 120, core='normal', emm=True)))
+    for sub, what, _, _, _, where, want in scenes + emm:
+        d = os.path.join(work, sub)
+        log = imgtests.read_lines(d, 'M.LOG') or []
+        with open(os.path.join(d, where), 'rb') as f:
+            data = f.read()
+        rec = data[512:1024] if sub in ('MDH', 'MDK', 'MEK') else data[1024:1536]
+        asks = sub in ('MDJ', 'MDK', 'MEK')
+        ran = rec[0x1C0:0x1C8] == b'VBM98FDC'
+        n = rec[0x1CC]
+        got = []
+        for i in range(min(n, 8)):
+            e = rec[0x1CD + i * 5:0x1CD + i * 5 + 5]
+            # 何のドライブの割り込みかは、期待する ST0 のユニット番号の欄で見る
+            unit = (want[i][1] & 3) if i < len(want) else 0
+            got.append((e[0], e[1] if asks else e[(3 if e[0] == 0x12 else 1) + unit]))
+        count = next((l for l in log if l.startswith('VBM98: FDC interrupts:')), '')
+        print('  %s %s: mask %02X, %d before the sense, %d in all: %s' % (
+            sub, what, rec[0x1C9], rec[0x1CA], n, ' '.join('%02X:%02X' % g for g in got) or '-'))
+        if count:
+            print('  %s   %s' % (sub, count))
+        checks.append(('%s: %s' % (what, 'the guest got %s' % ', then '.join('INT %02Xh with ST0 %02Xh' % w for w in want)
+                                   if want else 'the guest got no FDC interrupt'), ran and got == want))
+        checks.append(('%s: calling the original INT 13h handler comes back, and VBM98 returned to DOS' % what,
+                       ran and rec[0x1CB] == 1 and any('back to DOS' in l for l in log)))
+        if asks:
+            ev = [rec[0x1CD + i * 5:0x1CD + i * 5 + 5] for i in range(len(want))]
+            print('  %s   answers (vector, ST0, result bytes, 80h at the end): %s' % (sub, ' | '.join(e[:4].hex(' ') for e in ev)))
+            checks.append(('%s: each answer was ST0 and one more byte, then "no more" (80h)' % what,
+                           ran and all(e[2] == 2 and e[3] == 1 for e in ev)))
+        checks.append(('%s: port C8h reads the same after the interrupts as before them' % what,
+                       ran and rec[0x1F5] == rec[0x1F6]))
+        if sub.startswith('ME'):
+            checks.append(('%s: VBM98 ran through VCPI' % what, any('VCPI' in l for l in log)))
+        if sub == 'MDG':
+            checks.append(('%s: none came while it was masked' % what, ran and rec[0x1CA] == 0))
+        elif want:
+            checks.append(('%s: they came right after the menu was closed, not only at the next INT 1Bh' % what,
+                           ran and rec[0x1CA] == len(want)))
+        if sub == 'MDT':
+            checks.append(('%s: the interrupt is masked at the start, and the original handler is the hook page' % what,
+                           ran and (rec[0x1C9] & 0x08) != 0 and any(' 13=1' in l for l in log if 'redirected vector hits' in l)))
+        else:
+            checks.append(('%s: an INT 13h that VBM98 did not give goes on to the ROM' % what,
+                           ran and count.endswith('from the hardware, passed to the ROM: 1')))
+    ok = True
+    for name, c in checks:
+        print('%s %s' % ('ok  ' if c else 'FAIL', name))
+        ok = ok and c
+    print('媒体の入れ替えの割り込み: %s' % ('通過' if ok else '失敗'))
+    return ok
+
+
+TESTS = (('img', 'IMGDUMP.EXE', test_img), ('fdb', 'FDBTEST.EXE', test_fdb), ('fdmem', 'VBM98.EXE', test_fdmem), ('media', 'VBM98.EXE', test_media), ('mon', 'MONPROBE.EXE', test_mon), ('boot', 'VBM98.EXE', test_boot),
          ('hook', 'VBM98.EXE', test_hook), ('msdos', 'VBM98.EXE', test_msdos), ('nfdid', 'VBM98.EXE', test_nfdid),
          ('boot2dd', 'VBM98.EXE', test_boot2dd), ('d88', 'VBM98.EXE', test_d88), ('blank', 'VBM98.EXE', test_blank), ('profile', 'VBM98.EXE', test_profile),
          ('shot', 'VBM98.EXE', test_shot), ('con', 'VBM98.EXE', test_con), ('isr', 'VBM98.EXE', test_isr), ('cpu', 'VBM98.EXE', test_cpu), ('menu', 'VBM98.EXE', test_menu), ('vsync', 'VBM98.EXE', test_vsync), ('page0', 'VBM98.EXE', test_page0), ('wrap', 'VBM98.EXE', test_wrap), ('kdefer', 'VBM98.EXE', test_kdefer),

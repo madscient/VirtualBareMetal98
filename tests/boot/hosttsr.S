@@ -17,6 +17,8 @@
  * 引数に K を付けて実行すると、上の横取りは入れず、INT 09h を「元のハンドラへ渡さず自分で片付ける」形で横取りする
  * (ROM の入口を追えない横取り。キーボードの IRQ が印で受けられる状態でも、ゲストの割り込みマスクで閉じられない
  * ことを見る。閉じるとホットキーが効かなくなる)。
+ * 引数に F を付けて実行すると、INT 13h (FDC の割り込み。スレーブの IR3) だけを、元のハンドラへ飛ぶ形で横取りする
+ * (試験 media。IRQ11 がゲストの割り込みマスクで閉じられていても、媒体の入れ替えが届くかを見る)。
  * 引数なしのときは、常駐する前に「HOSTTSR at <セグメント>」を標準出力へ出す。
  * 引数に M を付けて実行すると、常駐せずに、INT 0Bh (ふだん閉じてある IRQ3) のベクタを A500:0000 に向けて終わる。
  * MS-DOS 6.2 の EMM386.EXE が /MOVEHDBIOS でディスク BIOS を移す先で、EMM ドライバが写し替えた、書けないメモリに
@@ -36,6 +38,7 @@ old1a:  .word   0, 0
 old19:  .word   0, 0
 old11:  .word   0, 0
 old18:  .word   0, 0
+old13:  .word   0, 0
 romretf: .word  0, 0xF000
 
 new09:
@@ -60,6 +63,9 @@ new18:
         mov     ax, 0x0141
         iret
 1:      jmp     dword ptr cs:[old18]
+
+new13:
+        jmp     dword ptr cs:[old13]
 
 new19:
         push    0x8000
@@ -94,7 +100,19 @@ install:
         sti
         mov     ax, 0x4C00
         int     0x21
-7:      cmp     al, 0x4B                /* K */
+7:      cmp     al, 0x46                /* F */
+        jne     6f
+        xor     ax, ax
+        mov     es, ax
+        cli
+        mov     eax, es:[0x13 * 4]
+        mov     [old13], eax
+        mov     word ptr es:[0x13 * 4], offset new13
+        mov     es:[0x13 * 4 + 2], cs
+        sti
+        mov     dx, offset resident_end
+        int     0x27
+6:      cmp     al, 0x4B                /* K */
         jne     9f
         xor     ax, ax
         mov     es, ax

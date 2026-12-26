@@ -704,17 +704,62 @@ FARTEXT int __far vm_mount(int unit, const char *path, u16 index, int quiet)
 }
 
 /*
- * 実物では媒体を入れ替えると FDC が準備の変化の割り込みを上げ、BIOS がその ST0 を結果領域に書く。ゲームのディスクに
- * 入っている IO.SYS のメディアチェックはこの ST0 だけを見て、変わっていなければ INT 1Bh を呼ばずに前の媒体の
- * バッファを使い続ける (design.md §12)。VBM98 は割り込みを起こさないので、ST0 だけを同じ値にする。
- * 取り出しの C8h (NR も立つ) は参考実装の値で、IO.SYS はどちらでも見分け直す
+ * 実物では媒体を入れ替えると FDC が準備の変化の割り込みを上げ、BIOS がその ST0 を結果領域に書く。取り出しと
+ * 挿入で 1 回ずつで、ST0 は準備でなくなったとき C8h (NR も立つ)、準備ができたとき C0h に、ユニット番号を足した値。
+ * ゲームのディスクに入っている DOS のメディアチェックには、この ST0 だけを見るものと、割り込みのハンドラで C8h を
+ * 見て控えるものがあり、どちらも、変わっていなければ INT 1Bh を呼ばずに前の媒体の内容を使い続ける (design.md §12)。
+ * 割り込みはゲストが受けられるときに feed_keys が渡す。ST0 だけは、それを待たずにここで最後の値にしておく
  */
-FARTEXT void __far vm_media_changed(int unit)
-{
-    u8 st0 = (u8)((fb.img[unit] ? 0xC0 : 0xC8) | unit);
+#define MEDIA_GONE  1       /* 準備でなくなった */
+#define MEDIA_READY 2       /* 準備ができた */
+static u8 media_due[2];     /* ユニットごとの、まだ渡していない割り込み。MEDIA_GONE、MEDIA_READY の順に渡す */
+static u16 media_given;     /* 渡した回数 */
+static u8 guest_if640;      /* ゲストのドライブは 640KB インタフェースにつながっている (boot_equip が起動時に決める) */
 
-    g_rmw8((u32)FDB_WA_RESULT + (u32)unit * 8, st0, 0xFF);
+/*
+ * BIOS ワークエリアの結果領域に ST0 を書く。640KB インタフェースの番地 (シークとリキャリブレートの結果、ユニットごとに
+ * ST0 と PCN) は資料と参考実装による。準備の変化がここに入ることは参考実装だけで、実機では未確認 (design.md §12)
+ */
+static FARTEXT void __far media_st0(int unit, u8 st0)
+{
+    g_rmw8(guest_if640 ? 0x05D8UL + (u32)unit * 2 : (u32)FDB_WA_RESULT + (u32)unit * 8, st0, 0xFF);
+}
+
+FARTEXT void __far vm_media_changed(int unit, int had)
+{
+    u8 here = (u8)(fb.img[unit] != 0);
+    u8 st0 = (u8)((here ? 0xC0 : 0xC8) | unit);
+
+    if (had)
+        media_due[unit] |= MEDIA_GONE;
+    if (here)
+        media_due[unit] |= MEDIA_READY;
+    else
+        media_due[unit] &= (u8)~MEDIA_READY;
+    media_st0(unit, st0);
     log_line("VBM98: drive %d: ST0 %02X put in the guest's disk BIOS result area (the media changed)\n", unit, st0);
+}
+
+/*
+ * 次に渡す割り込みを 1 つ取り出し、その ST0 を書いて、FDC に理由を尋ねられたときの答えを用意する (vbm.h の fdc_ask)。
+ * media_due のどれかが立っているときに呼ぶ
+ */
+static FARTEXT NOINLINE void __far media_take(void)
+{
+    int unit = media_due[0] ? 0 : 1;
+    u8 what = (u8)(media_due[unit] & MEDIA_GONE ? MEDIA_GONE : MEDIA_READY);
+    u8 st0 = (u8)((what == MEDIA_GONE ? 0xC8 : 0xC0) | unit);
+
+    media_due[unit] &= (u8)~what;
+    media_st0(unit, st0);
+    fdc_port = guest_if640 ? 0xC8 : 0x90;
+    fdc_st0 = st0;
+    fdc_left = 0;
+    fdc_pend = 1;
+    fdc_ask = 1;
+    fdc_given = 1;
+    media_given++;
+    log_line("VBM98: drive %d: INT %02Xh given to the guest with ST0 %02X\n", unit, guest_if640 ? 0x12 : 0x13, st0);
 }
 
 FARTEXT int __far vm_blank(int unit, const char *path, u8 kind)
@@ -796,10 +841,9 @@ static FARTEXT u8 __far boot_dua(void)
 
 static FARTEXT void __far boot_equip(u8 *equip)
 {
-    int if640 = imgs[0].media == DIMG_MEDIA_2DD || imgs[0].media == DIMG_MEDIA_2D;
-
-    equip[0] = (u8)(if640 ? 0x00 : 0x03);
-    equip[1] = (u8)(if640 ? 0x30 : 0x00);
+    guest_if640 = (u8)(imgs[0].media == DIMG_MEDIA_2DD || imgs[0].media == DIMG_MEDIA_2D);
+    equip[0] = (u8)(guest_if640 ? 0x00 : 0x03);
+    equip[1] = (u8)(guest_if640 ? 0x30 : 0x00);
 }
 
 /* ---------------------------------------------------------------- INT 1Bh */
@@ -1351,9 +1395,19 @@ static FARTEXT int __far guest_memory(int first)
     held_imr_m = held_imr_s = 0;
     for (i = 0; i < HOOK_VEC_MAX; i++) {
         const u8 *e = ivtbuf + i * 4;
+        u16 vseg = (u16)(e[2] | (e[3] << 8)), voff = (u16)(e[0] | (e[1] << 8));
+        int rom, fdc = i == 0x12 || i == 0x13;
 
-        if (i == 0x1B || in_rom((u16)(e[2] | (e[3] << 8)), (u16)(e[0] | (e[1] << 8))))
+        if (i == 0x1B)
             continue;
+        rom = in_rom(vseg, voff);
+        /* FDC の割り込みは ROM を指していても印にし、実物の割り込みだけを ROM へ進める (vbm.h の fdc_rom) */
+        if (fdc) {
+            fdc_rom[i - 0x12][0] = rom ? voff : 0;
+            fdc_rom[i - 0x12][1] = rom ? vseg : 0;
+        } else if (rom) {
+            continue;
+        }
         if (rom_ent[i]) {
             ent[0] = (u8)rom_ent[i];
             ent[1] = (u8)(rom_ent[i] >> 8);
@@ -1368,7 +1422,7 @@ static FARTEXT int __far guest_memory(int first)
          */
         if (i >= 0x08 && i <= 0x0F && i != 0x09 && i != 0x0F)
             held_imr_m |= (u8)(1 << (i - 0x08));
-        else if (i >= 0x10 && i <= 0x17)
+        else if (i >= 0x10 && i <= 0x17 && !rom)
             held_imr_s |= (u8)(1 << (i - 0x10));
         off = (u16)(HOOK_VEC_OFF + i * 4);
         ent[0] = (u8)off;
@@ -1378,7 +1432,8 @@ static FARTEXT int __far guest_memory(int first)
         g_write((u32)i * 4, mon_data_seg(), (u16)(unsigned)ent, 4);
         if (first) {
             mon_hook_add(HOOK_PAGE_LIN + off, HOOK_VEC);
-            say(" %02X", i);
+            if (!rom)
+                say(" %02X", i);
         }
     }
     if (first) {
@@ -1738,6 +1793,9 @@ static FARTEXT void __far print_hits(void)
         if (vec_hits[v])
             say(" %02X=%u", v, vec_hits[v]);
     say("\n");
+    if (media_given || fdc_passed)
+        say("VBM98: FDC interrupts: given to the guest for media changes: %u; from the hardware, passed to the ROM: %u\n",
+            media_given, fdc_passed);
     if (fb.cmiss)
         say("VBM98: sectors matched without the cylinder number in their ID: %u\n", fb.cmiss);
     if (dma_opens)
@@ -1763,9 +1821,29 @@ static u8 resume_due;       /* メニューのあいだに離された修飾キ�
 /* ホスト世界で控えたキーの行き先 (止めたときの表示に出す): ゲストへ渡した数、あふれて捨てた数、見送ったホットキーの数 */
 static u16 tap_fed, tap_dropped, tap_hot;
 
-static void inject_next(struct mon_guest *g)
+static u8 pic_read(u8 cmd_port, u8 ocw3);
+
+static u8 fdc_irq_seen;     /* ゲストのマスクで FDC の割り込みが開いているのを見た */
+
+/*
+ * 媒体の入れ替えの割り込みを、いまゲストに渡せるか。スレーブに処理中の割り込みがあれば待つ (理由は feed_keys の EOI と
+ * 同じ)。ゲストが閉じていれば、実物の割り込みコントローラと同じく、開くまで待つ。ただし、起動時から閉じているのは
+ * ゲストではなくホストの都合 (ホストの DOS がそうしているか、guest_memory の held_imr_s) で、ゲストは知らないので、
+ * 一度開いているのを見るまでは開いているものとして扱う
+ */
+static int media_ready(void)
 {
-    u8 frame[6], vec[4];
+    u8 shut = (u8)((guest_imr_m & 0x80) | (guest_imr_s & (guest_if640 ? 0x04 : 0x08)));
+
+    if (!shut)
+        fdc_irq_seen = 1;
+    return (media_due[0] | media_due[1]) && !(shut && fdc_irq_seen) && !pic_read(0x08, 0x0B);
+}
+
+/* 次の 1 つを渡す。media (media_ready の結果) が真なら媒体の入れ替え (INT 12h・13h)、偽なら待ち行列のキー (INT 09h) */
+static void inject_next(struct mon_guest *g, int media)
+{
+    u8 frame[6], vec[4], v = 0x09;
     u16 sp = (u16)g->esp;
 
     resume_cs = g->cs;
@@ -1779,30 +1857,39 @@ static void inject_next(struct mon_guest *g)
     sp = (u16)(sp - 6);
     g_write(lin(g->ss, sp), mon_data_seg(), (u16)(unsigned)frame, 6);
     g->esp = (g->esp & 0xFFFF0000UL) | sp;
-    g_read(0x09 * 4, mon_data_seg(), (u16)(unsigned)vec, 4);
+    if (media) {
+        v = (u8)(guest_if640 ? 0x12 : 0x13);
+        media_take();
+    } else {
+        kbd_code = inject_queue[inject_i++];
+        kbd_pending = 1;
+    }
+    g_read((u32)v * 4, mon_data_seg(), (u16)(unsigned)vec, 4);
     g->ip = (u16)(vec[0] | (vec[1] << 8));
     g->cs = (u16)(vec[2] | (vec[3] << 8));
     g->eflags &= ~(u32)(EFL_IF | EFL_TF);
-    kbd_code = inject_queue[inject_i++];
-    kbd_pending = 1;
     inject_busy = 1;
 }
 
 static void kbd_done(struct mon_guest *g)
 {
+    int media = media_ready();
+
     g->cs = resume_cs;
     g->ip = resume_ip;
-    if (inject_i < inject_n)
-        inject_next(g);
+    fdc_given = 0;
+    if (!fdc_pend && !fdc_left)
+        fdc_ask = 0;
+    if (media || inject_i < inject_n)
+        inject_next(g, media);
     else
         inject_busy = 0;
 }
 
-static u8 pic_read(u8 cmd_port, u8 ocw3);
-
 /*
  * ホスト世界にいる間に控えたキー (kbdtap.S) を、ゲストのキーボード割り込みのハンドラへ順に渡す (design.md §7)。
- * メニューのあいだに離された修飾キーと GRPH の符号 (resume_due) も、その前に同じ条件で渡す。
+ * メニューのあいだに離された修飾キーと GRPH の符号 (resume_due) と、媒体の入れ替えの割り込み (media_due) も、
+ * その前に同じ条件で渡す。
  * ゲストへ入る前に毎回呼ぶ。渡せるのは、ゲストが割り込みを受けられ (IF=1)、処理中の割り込みが無いときだけ:
  * ハンドラが出す EOI は、処理中のもののうち優先順位のいちばん高い 1 つを片付けるので、別の割り込みの処理の途中で
  * 渡すと、その割り込みを片付けてしまう。渡せないときは控えたまま次の機会を待つ。
@@ -1812,8 +1899,12 @@ static void feed_keys(struct mon_guest *g)
 {
     static u8 codes[KBD_TAP_MAX];
     u8 i, n;
+    int media;
 
-    if (inject_busy || (!resume_due && !kbd_tap_count() && (dev_feed_i == dev_feed_n || !dev_feed_ok)))
+    if (inject_busy)
+        return;
+    media = media_ready();
+    if (!media && (!resume_due && !kbd_tap_count() && (dev_feed_i == dev_feed_n || !dev_feed_ok)))
         return;
     _disable();
     if (!(g->eflags & EFL_IF) || pic_read(0x00, 0x0B)) {
@@ -1845,8 +1936,8 @@ static void feed_keys(struct mon_guest *g)
             tap_fed++;
         }
     }
-    if (inject_n)
-        inject_next(g);
+    if (media || inject_n)
+        inject_next(g, media);
 }
 
 /* ---------------------------------------------------------------- リセット */
@@ -1911,6 +2002,9 @@ static FARTEXT int __far vm_reset(struct mon_guest *g)
     inject_n = inject_i = 0;
     inject_busy = 0;
     resume_due = 0;
+    media_due[0] = media_due[1] = 0;
+    fdc_given = fdc_ask = fdc_pend = fdc_left = 0;
+    fdc_irq_seen = 0;
     kbd_feed_wait = 0;
     dma_reset();
     guest_imr_m = init_imr_m;
@@ -2977,6 +3071,11 @@ static FARTEXT NOINLINE int __far vm_setup(int argc, char **argv, struct opts *o
     for (i = 0x0E05; i <= 0x0E0B; i += 2)
         mon_trap_port((u16)i, 1);
     dma_reset();
+    /* FDC。媒体の入れ替えの割り込みを渡している間だけ VBM98 が答え、ほかは素通し (vbm.h の fdc_ask) */
+    for (i = 0; i <= 4; i += 2) {
+        mon_trap_port((u16)(0x90 + i), 1);
+        mon_trap_port((u16)(0xC8 + i), 1);
+    }
     /* -iotrap の読み替え元。読み替え先は vbm_r0.c が決める */
     for (i = 0; i < iotrap_n; i++)
         mon_trap_port(iotrap_guest[i], 1);
